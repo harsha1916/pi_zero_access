@@ -495,16 +495,24 @@ def handle_access(bits, value, reader_id):
     with ALLOWED_SET_LOCK:
         is_allowed = card_int in ALLOWED_SET
 
-    if is_blocked:
-        status = "Blocked"; name = "Blocked"
-    elif is_allowed:
+    # Check if user has privacy protection enabled
+    privacy_protected = False
+    if is_allowed:
         with USERS_LOCK:
             u = users.get(str(card_int))
             name = u.get("name","Unknown") if u else "Unknown"
+            privacy_protected = u.get("privacy_protected", False) if u else False
         status = "Access Granted"
         operate_relay("normal_rfid", relay)
+    elif is_blocked:
+        status = "Blocked"; name = "Blocked"
     else:
         status = "Access Denied"; name = "Unknown"
+
+    # PRIVACY PROTECTION: Skip transaction logging if user has privacy enabled
+    if privacy_protected:
+        logging.info(f"Privacy protected: Skipped transaction logging for card {card_int} ({name})")
+        return  # Access granted, relay operated, but no transaction logged
 
     # Check if transaction should be created (entry/exit tracking)
     if not entry_exit_tracker.should_create_transaction(card_int, reader_id):
@@ -696,7 +704,8 @@ def get_users():
                     "id":data.get("id",""),
                     "name":data.get("name",""),
                     "ref_id":data.get("ref_id",""),
-                    "blocked": b.get(card, False)})
+                    "blocked": b.get(card, False),
+                    "privacy_protected": data.get("privacy_protected", False)})
     out.sort(key=lambda x: x["name"].lower())
     return jsonify(out)
 
@@ -752,6 +761,41 @@ def unblock_user():
     if card in b: b.pop(card)
     save_blocked_users(b)
     return jsonify({"status":"success"})
+
+# --- Privacy Protection ---
+@app.route("/toggle_privacy", methods=["POST"])
+@require_both
+def toggle_privacy():
+    """Toggle privacy protection for a user (requires password confirmation)."""
+    try:
+        data = request.get_json(force=True)
+        card = str(data.get("card_number","")).strip()
+        password = data.get("password", "")
+        enable = data.get("enable", True)
+        
+        # Verify admin password
+        if not verify_password(password, ADMIN_PASSWORD_HASH):
+            logging.warning(f"Privacy toggle failed: Invalid password for card {card}")
+            return jsonify({"status":"error","message":"Invalid password"}), 401
+        
+        # Update user
+        curr = load_local_users()
+        if card not in curr:
+            return jsonify({"status":"error","message":"User not found"}), 404
+        
+        curr[card]["privacy_protected"] = enable
+        save_local_users(curr)
+        
+        action = "enabled" if enable else "disabled"
+        logging.warning(f"Privacy protection {action} for card {card} ({curr[card].get('name', 'Unknown')})")
+        
+        return jsonify({
+            "status":"success",
+            "message":f"Privacy protection {action} for {curr[card].get('name', 'Unknown')}"
+        })
+    except Exception as e:
+        logging.error(f"toggle_privacy error: {e}")
+        return jsonify({"status":"error","message":str(e)}), 500
 
 # --- Transactions (latest from memory + quick tail read) ---
 def tail_transactions(limit=50):
@@ -813,6 +857,228 @@ def get_today_stats():
         return jsonify(stats)
     except Exception as e:
         return jsonify({"status":"error","message":str(e)}), 500
+
+# --- Advanced Analytics ---
+@app.route("/get_analytics", methods=["GET"])
+@require_auth
+def get_analytics():
+    """Get comprehensive analytics for all users or specific user."""
+    try:
+        days = int(request.args.get("days", 7))  # Last N days
+        user_card = request.args.get("card", None)  # Optional: specific user
+        
+        # Get transactions for the period
+        limit = min(days * 500, 5000)  # Estimate ~500 transactions per day, cap at 5000
+        transactions = tail_transactions(limit)
+        
+        # Filter by date range
+        cutoff_time = time.time() - (days * 24 * 3600)
+        transactions = [tx for tx in transactions if tx.get("timestamp", 0) >= cutoff_time]
+        
+        # Filter by user if specified
+        if user_card:
+            transactions = [tx for tx in transactions if tx.get("card") == user_card]
+        
+        # Calculate analytics
+        analytics = {
+            "period_days": days,
+            "total_transactions": len(transactions),
+            "status_breakdown": {"granted": 0, "denied": 0, "blocked": 0},
+            "reader_breakdown": {1: 0, 2: 0, 3: 0},
+            "hourly_distribution": {str(i): 0 for i in range(24)},
+            "daily_distribution": {},
+            "top_users": {},
+            "peak_hour": 0,
+            "peak_day": "",
+            "busiest_reader": 1,
+            "unique_users": 0,
+            "unique_cards": set()
+        }
+        
+        # Process transactions
+        for tx in transactions:
+            # Status breakdown
+            status = tx.get("status", "")
+            if status == "Access Granted":
+                analytics["status_breakdown"]["granted"] += 1
+            elif status == "Access Denied":
+                analytics["status_breakdown"]["denied"] += 1
+            elif status == "Blocked":
+                analytics["status_breakdown"]["blocked"] += 1
+            
+            # Reader breakdown
+            reader = tx.get("reader", 1)
+            if reader in analytics["reader_breakdown"]:
+                analytics["reader_breakdown"][reader] += 1
+            
+            # Hourly distribution
+            ts = tx.get("timestamp", 0)
+            dt = datetime.fromtimestamp(ts)
+            hour = str(dt.hour)
+            analytics["hourly_distribution"][hour] += 1
+            
+            # Daily distribution
+            day = dt.strftime("%Y-%m-%d")
+            analytics["daily_distribution"][day] = analytics["daily_distribution"].get(day, 0) + 1
+            
+            # Top users (if not filtering by user)
+            if not user_card:
+                card = tx.get("card", "Unknown")
+                name = tx.get("name", "Unknown")
+                key = f"{name}|{card}"
+                analytics["top_users"][key] = analytics["top_users"].get(key, 0) + 1
+                analytics["unique_cards"].add(card)
+        
+        # Calculate derived stats
+        if analytics["hourly_distribution"]:
+            analytics["peak_hour"] = int(max(analytics["hourly_distribution"].items(), key=lambda x: x[1])[0])
+        
+        if analytics["daily_distribution"]:
+            analytics["peak_day"] = max(analytics["daily_distribution"].items(), key=lambda x: x[1])[0]
+        
+        if analytics["reader_breakdown"]:
+            analytics["busiest_reader"] = max(analytics["reader_breakdown"].items(), key=lambda x: x[1])[0]
+        
+        analytics["unique_users"] = len(analytics["unique_cards"])
+        
+        # Convert top users to list (sorted by count)
+        if not user_card:
+            top_users_list = []
+            for key, count in sorted(analytics["top_users"].items(), key=lambda x: x[1], reverse=True)[:10]:
+                name, card = key.split("|", 1)
+                top_users_list.append({"name": name, "card": card, "count": count})
+            analytics["top_users"] = top_users_list
+        
+        # Convert unique_cards set to count
+        analytics["unique_cards"] = analytics["unique_users"]
+        
+        return jsonify({
+            "status": "success",
+            "analytics": analytics,
+            "user_filter": user_card
+        })
+    except Exception as e:
+        logging.error(f"get_analytics error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route("/get_user_report", methods=["GET"])
+@require_auth
+def get_user_report():
+    """Get detailed report for a specific user."""
+    try:
+        card = request.args.get("card", "")
+        days = int(request.args.get("days", 30))
+        
+        if not card:
+            return jsonify({"status": "error", "message": "Card number required"}), 400
+        
+        # Get user info
+        users_data = load_local_users()
+        blocked = load_blocked_users()
+        
+        user_info = users_data.get(card, {})
+        if not user_info:
+            return jsonify({"status": "error", "message": "User not found"}), 404
+        
+        # Get transactions
+        limit = min(days * 100, 2000)
+        all_transactions = tail_transactions(limit)
+        
+        cutoff_time = time.time() - (days * 24 * 3600)
+        user_transactions = [
+            tx for tx in all_transactions 
+            if tx.get("card") == card and tx.get("timestamp", 0) >= cutoff_time
+        ]
+        
+        # Calculate statistics
+        report = {
+            "user": {
+                "name": user_info.get("name", "Unknown"),
+                "card": card,
+                "id": user_info.get("id", ""),
+                "ref_id": user_info.get("ref_id", ""),
+                "blocked": blocked.get(card, False)
+            },
+            "period_days": days,
+            "summary": {
+                "total_accesses": len(user_transactions),
+                "granted": 0,
+                "denied": 0,
+                "blocked": 0,
+                "avg_per_day": 0
+            },
+            "patterns": {
+                "most_used_reader": 1,
+                "favorite_hour": 0,
+                "first_access": None,
+                "last_access": None
+            },
+            "timeline": [],
+            "hourly_pattern": {str(i): 0 for i in range(24)},
+            "reader_usage": {1: 0, 2: 0, 3: 0}
+        }
+        
+        if not user_transactions:
+            return jsonify({"status": "success", "report": report})
+        
+        # Process transactions
+        first_ts = float('inf')
+        last_ts = 0
+        
+        for tx in user_transactions:
+            status = tx.get("status", "")
+            ts = tx.get("timestamp", 0)
+            reader = tx.get("reader", 1)
+            
+            # Status counts
+            if status == "Access Granted":
+                report["summary"]["granted"] += 1
+            elif status == "Access Denied":
+                report["summary"]["denied"] += 1
+            elif status == "Blocked":
+                report["summary"]["blocked"] += 1
+            
+            # Hourly pattern
+            hour = datetime.fromtimestamp(ts).hour
+            report["hourly_pattern"][str(hour)] += 1
+            
+            # Reader usage
+            if reader in report["reader_usage"]:
+                report["reader_usage"][reader] += 1
+            
+            # Timeline (last 20 transactions)
+            report["timeline"].append({
+                "timestamp": ts,
+                "reader": reader,
+                "status": status
+            })
+            
+            # Track first/last
+            if ts < first_ts:
+                first_ts = ts
+            if ts > last_ts:
+                last_ts = ts
+        
+        # Sort timeline by time (newest first)
+        report["timeline"] = sorted(report["timeline"], key=lambda x: x["timestamp"], reverse=True)[:20]
+        
+        # Calculate patterns
+        report["patterns"]["first_access"] = first_ts if first_ts != float('inf') else None
+        report["patterns"]["last_access"] = last_ts if last_ts > 0 else None
+        
+        if report["hourly_pattern"]:
+            report["patterns"]["favorite_hour"] = int(max(report["hourly_pattern"].items(), key=lambda x: x[1])[0])
+        
+        if report["reader_usage"]:
+            report["patterns"]["most_used_reader"] = max(report["reader_usage"].items(), key=lambda x: x[1])[0]
+        
+        if days > 0:
+            report["summary"]["avg_per_day"] = round(len(user_transactions) / days, 2)
+        
+        return jsonify({"status": "success", "report": report})
+    except Exception as e:
+        logging.error(f"get_user_report error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 # --- Relays ---
 @app.route("/relay", methods=["POST"])

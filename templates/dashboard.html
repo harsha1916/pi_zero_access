@@ -173,7 +173,7 @@
                 <!-- Live Transactions -->
                 <div class="section">
                     <div class="section-header">
-                        <h2>Live Transactions (Latest 10)</h2>
+                        <h2>Live Transactions</h2>
                         <span class="live-indicator">
                             <span class="pulse"></span>
                             Live
@@ -194,6 +194,17 @@
                                 <tr><td colspan="5" class="text-center">Loading...</td></tr>
                             </tbody>
                         </table>
+                    </div>
+                    <div class="pagination-controls" id="livePaginationControls" style="display: none;">
+                        <button class="btn btn-secondary" id="prevPageBtn" disabled>Previous</button>
+                        <span id="pageInfo">Page 1 of 1</span>
+                        <button class="btn btn-secondary" id="nextPageBtn" disabled>Next</button>
+                        <select id="itemsPerPage" class="form-control" style="width: auto; display: inline-block; margin-left: 15px;">
+                            <option value="10">10 per page</option>
+                            <option value="25" selected>25 per page</option>
+                            <option value="50">50 per page</option>
+                            <option value="100">100 per page</option>
+                        </select>
                     </div>
                 </div>
             </div>
@@ -272,11 +283,12 @@
                                 <th>Card Number</th>
                                 <th>ID</th>
                                 <th>Status</th>
+                                <th>Privacy</th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="usersTable">
-                            <tr><td colspan="5" class="text-center">Loading...</td></tr>
+                            <tr><td colspan="6" class="text-center">Loading...</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -285,47 +297,215 @@
             <!-- Analytics Tab -->
             <div class="tab-content" id="analyticsTab">
                 <div class="page-header">
-                    <h1>User Analytics</h1>
+                    <h1>📊 Advanced Analytics & Reports</h1>
+                    <div style="display: flex; gap: 10px;">
+                        <select id="analyticsMode" class="form-control" style="width: auto;">
+                            <option value="all">System Overview</option>
+                            <option value="user">User Report</option>
+                        </select>
+                        <select id="analyticsPeriod" class="form-control" style="width: auto;">
+                            <option value="7">Last 7 Days</option>
+                            <option value="14">Last 14 Days</option>
+                            <option value="30" selected>Last 30 Days</option>
+                            <option value="60">Last 60 Days</option>
+                            <option value="90">Last 90 Days</option>
+                        </select>
+                        <button class="btn btn-primary" id="refreshAnalyticsBtn">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
+                            Refresh
+                        </button>
+                    </div>
                 </div>
 
-                <div class="search-section">
-                    <div class="form-group">
-                        <label>Search User</label>
-                        <input type="text" id="analyticsSearch" placeholder="Enter name or card number...">
+                <!-- System Overview Mode -->
+                <div id="systemAnalytics" style="display: block;">
+                    <!-- Summary Cards -->
+                    <div class="stats-grid" style="margin-bottom: 30px;">
+                        <div class="stat-card mini">
+                            <h4>Total Transactions</h4>
+                            <div class="stat-number" id="analyticsTotal">0</div>
+                        </div>
+                        <div class="stat-card mini success">
+                            <h4>Success Rate</h4>
+                            <div class="stat-number" id="analyticsSuccessRate">0%</div>
+                        </div>
+                        <div class="stat-card mini">
+                            <h4>Unique Users</h4>
+                            <div class="stat-number" id="analyticsUniqueUsers">0</div>
+                        </div>
+                        <div class="stat-card mini">
+                            <h4>Avg Per Day</h4>
+                            <div class="stat-number" id="analyticsAvgPerDay">0</div>
+                        </div>
                     </div>
-                    <button class="btn btn-primary" id="analyticsSearchBtn">Search</button>
-                </div>
 
-                <div id="analyticsResults" style="display: none;">
-                    <div class="card">
-                        <h3>User Information</h3>
-                        <div id="userInfo"></div>
+                    <!-- Charts Row 1 -->
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 20px; margin-bottom: 20px;">
+                        <div class="card">
+                            <h3>📈 Hourly Distribution</h3>
+                            <div id="hourlyChart" class="chart-container"></div>
+                        </div>
+                        
+                        <div class="card">
+                            <h3>🎯 Status Breakdown</h3>
+                            <div id="statusChart" class="chart-container"></div>
+                        </div>
                     </div>
 
+                    <!-- Charts Row 2 -->
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 20px; margin-bottom: 20px;">
+                        <div class="card">
+                            <h3>🚪 Reader Usage</h3>
+                            <div id="readerChart" class="chart-container"></div>
+                        </div>
+                        
+                        <div class="card">
+                            <h3>📅 Daily Trend</h3>
+                            <div id="dailyChart" class="chart-container"></div>
+                        </div>
+                    </div>
+
+                    <!-- Top Users Table -->
                     <div class="card">
-                        <h3>Recent Activity</h3>
+                        <h3>👥 Top 10 Most Active Users</h3>
                         <div class="table-container">
                             <table class="data-table">
                                 <thead>
                                     <tr>
-                                        <th>Timestamp</th>
-                                        <th>Reader</th>
-                                        <th>Status</th>
+                                        <th>#</th>
+                                        <th>Name</th>
+                                        <th>Card Number</th>
+                                        <th>Access Count</th>
+                                        <th>Action</th>
                                     </tr>
                                 </thead>
-                                <tbody id="userActivityTable">
+                                <tbody id="topUsersTable">
+                                    <tr><td colspan="5" class="text-center">Loading...</td></tr>
                                 </tbody>
                             </table>
                         </div>
                     </div>
+
+                    <!-- Insights -->
+                    <div class="card">
+                        <h3>💡 Key Insights</h3>
+                        <div id="insights" class="insights-grid">
+                            <div class="insight-item">
+                                <strong>Peak Hour:</strong>
+                                <span id="insightPeakHour">-</span>
+                            </div>
+                            <div class="insight-item">
+                                <strong>Busiest Day:</strong>
+                                <span id="insightPeakDay">-</span>
+                            </div>
+                            <div class="insight-item">
+                                <strong>Most Used Reader:</strong>
+                                <span id="insightBusiestReader">-</span>
+                            </div>
+                        </div>
+                    </div>
                 </div>
 
-                <div id="analyticsEmpty" class="empty-state">
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <circle cx="11" cy="11" r="8"></circle>
-                        <path d="m21 21-4.35-4.35"></path>
-                    </svg>
-                    <p>Enter a name or card number to view analytics</p>
+                <!-- User Report Mode -->
+                <div id="userAnalytics" style="display: none;">
+                    <div class="search-section">
+                        <div class="form-group">
+                            <label>Search User by Name or Card Number</label>
+                            <input type="text" id="userReportSearch" placeholder="Enter name or card number...">
+                        </div>
+                        <button class="btn btn-primary" id="userReportSearchBtn">Generate Report</button>
+                    </div>
+
+                    <div id="userReportResults" style="display: none;">
+                        <!-- User Info Card -->
+                        <div class="card">
+                            <h3>👤 User Information</h3>
+                            <div id="userReportInfo" class="user-info-grid"></div>
+                        </div>
+
+                        <!-- User Summary -->
+                        <div class="stats-grid">
+                            <div class="stat-card mini">
+                                <h4>Total Accesses</h4>
+                                <div class="stat-number" id="userTotalAccess">0</div>
+                            </div>
+                            <div class="stat-card mini success">
+                                <h4>Granted</h4>
+                                <div class="stat-number" id="userGranted">0</div>
+                            </div>
+                            <div class="stat-card mini danger">
+                                <h4>Denied</h4>
+                                <div class="stat-number" id="userDenied">0</div>
+                            </div>
+                            <div class="stat-card mini">
+                                <h4>Avg/Day</h4>
+                                <div class="stat-number" id="userAvgPerDay">0</div>
+                            </div>
+                        </div>
+
+                        <!-- User Charts -->
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 20px; margin-bottom: 20px;">
+                            <div class="card">
+                                <h3>🕐 Hourly Pattern</h3>
+                                <div id="userHourlyChart" class="chart-container"></div>
+                            </div>
+                            
+                            <div class="card">
+                                <h3>🚪 Reader Preference</h3>
+                                <div id="userReaderChart" class="chart-container"></div>
+                            </div>
+                        </div>
+
+                        <!-- User Patterns -->
+                        <div class="card">
+                            <h3>📊 Access Patterns</h3>
+                            <div class="insights-grid">
+                                <div class="insight-item">
+                                    <strong>Favorite Hour:</strong>
+                                    <span id="userFavoriteHour">-</span>
+                                </div>
+                                <div class="insight-item">
+                                    <strong>Most Used Reader:</strong>
+                                    <span id="userMostUsedReader">-</span>
+                                </div>
+                                <div class="insight-item">
+                                    <strong>First Access:</strong>
+                                    <span id="userFirstAccess">-</span>
+                                </div>
+                                <div class="insight-item">
+                                    <strong>Last Access:</strong>
+                                    <span id="userLastAccess">-</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Recent Activity -->
+                        <div class="card">
+                            <h3>📝 Recent Activity (Last 20)</h3>
+                            <div class="table-container">
+                                <table class="data-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Timestamp</th>
+                                            <th>Reader</th>
+                                            <th>Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="userTimelineTable">
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="userReportEmpty" class="empty-state">
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <circle cx="11" cy="11" r="8"></circle>
+                            <path d="m21 21-4.35-4.35"></path>
+                        </svg>
+                        <p>Enter a name or card number to generate user report</p>
+                    </div>
                 </div>
             </div>
 
@@ -470,6 +650,17 @@
                         </small>
                     </div>
                     
+                    <div class="form-actions" style="margin-top: 20px;">
+                        <button type="button" class="btn btn-primary" id="saveTrackingBtn">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+                                <polyline points="17 21 17 13 7 13 7 21"></polyline>
+                                <polyline points="7 3 7 8 15 8"></polyline>
+                            </svg>
+                            Save Tracking Settings
+                        </button>
+                    </div>
+                    
                     <div class="info" style="margin-top: 15px;">
                         <strong>ℹ️ Entry/Exit Tracking:</strong><br>
                         When enabled, the system tracks each card's last scan. A transaction is only created when:
@@ -487,6 +678,17 @@
                         <label>Entity ID (Firebase)</label>
                         <input type="text" id="entityId" placeholder="default_entity" class="form-control">
                         <small style="color: #666;">Entity identifier for Firebase cloud sync (change if using multiple sites)</small>
+                    </div>
+                    
+                    <div class="form-actions" style="margin-top: 20px;">
+                        <button type="button" class="btn btn-primary" id="saveEntityBtn">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+                                <polyline points="17 21 17 13 7 13 7 21"></polyline>
+                                <polyline points="7 3 7 8 15 8"></polyline>
+                            </svg>
+                            Save Entity ID
+                        </button>
                     </div>
                 </div>
 
@@ -574,6 +776,39 @@
                     <button type="submit" class="btn btn-primary">Add User</button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Privacy Protection Modal -->
+    <div id="privacyModal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2>🔒 Privacy Protection</h2>
+                <button class="close-btn" onclick="closePrivacyModal()">&times;</button>
+            </div>
+            <div style="padding: 20px;">
+                <div class="warning" style="margin-bottom: 20px;">
+                    <strong>⚠️ Important:</strong> Enabling privacy protection will prevent this user's transactions from being logged. They will still have access, but no records will be saved.
+                </div>
+                
+                <div id="privacyUserInfo" style="margin-bottom: 20px; padding: 15px; background: #f5f5f5; border-radius: 4px;">
+                    <strong>User:</strong> <span id="privacyUserName"></span><br>
+                    <strong>Card:</strong> <span id="privacyUserCard"></span><br>
+                    <strong>Action:</strong> <span id="privacyAction"></span>
+                </div>
+                
+                <form id="privacyForm">
+                    <div class="form-group">
+                        <label>Admin Password (Required) *</label>
+                        <input type="password" id="privacyPassword" required autocomplete="current-password" placeholder="Enter your admin password">
+                        <small style="color: #666;">Password verification required for privacy changes</small>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" onclick="closePrivacyModal()">Cancel</button>
+                        <button type="submit" class="btn btn-danger" id="confirmPrivacyBtn">Confirm</button>
+                    </div>
+                </form>
+            </div>
         </div>
     </div>
 

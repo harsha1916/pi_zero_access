@@ -111,19 +111,36 @@ async function loadTodayStats() {
     document.getElementById('blockedScans').textContent = stats.blocked || 0;
 }
 
+// Pagination state for live transactions
+let currentPage = 1;
+let itemsPerPage = 25;
+let allLiveTransactions = [];
+
 async function loadLiveTransactions() {
-    const result = await apiCall('/get_transactions?limit=10');
+    const result = await apiCall('/get_transactions?limit=200');
     if (!result || !result.ok) return;
 
-    const transactions = result.data;
-    const tbody = document.getElementById('liveTransactions');
+    allLiveTransactions = result.data;
+    displayLiveTransactionsPage();
+}
 
-    if (transactions.length === 0) {
+function displayLiveTransactionsPage() {
+    const tbody = document.getElementById('liveTransactions');
+    
+    if (allLiveTransactions.length === 0) {
         tbody.innerHTML = '<tr><td colspan="5" class="text-center">No transactions yet</td></tr>';
+        document.getElementById('livePaginationControls').style.display = 'none';
         return;
     }
 
-    tbody.innerHTML = transactions.map(tx => {
+    // Calculate pagination
+    const totalPages = Math.ceil(allLiveTransactions.length / itemsPerPage);
+    const startIndex = (currentPage - 1) * itemsPerPage;
+    const endIndex = startIndex + itemsPerPage;
+    const pageTransactions = allLiveTransactions.slice(startIndex, endIndex);
+
+    // Render transactions
+    tbody.innerHTML = pageTransactions.map(tx => {
         const statusClass = tx.status === 'Access Granted' ? 'status-granted' :
                           tx.status === 'Blocked' ? 'status-blocked' : 'status-denied';
         return `
@@ -136,6 +153,12 @@ async function loadLiveTransactions() {
             </tr>
         `;
     }).join('');
+
+    // Update pagination controls
+    document.getElementById('livePaginationControls').style.display = 'flex';
+    document.getElementById('pageInfo').textContent = `Page ${currentPage} of ${totalPages} (${allLiveTransactions.length} total)`;
+    document.getElementById('prevPageBtn').disabled = currentPage === 1;
+    document.getElementById('nextPageBtn').disabled = currentPage === totalPages;
 }
 
 function initDashboard() {
@@ -143,8 +166,39 @@ function initDashboard() {
     loadTodayStats();
     loadLiveTransactions();
 
+    // Pagination controls
+    document.getElementById('prevPageBtn').addEventListener('click', () => {
+        if (currentPage > 1) {
+            currentPage--;
+            displayLiveTransactionsPage();
+        }
+    });
+
+    document.getElementById('nextPageBtn').addEventListener('click', () => {
+        const totalPages = Math.ceil(allLiveTransactions.length / itemsPerPage);
+        if (currentPage < totalPages) {
+            currentPage++;
+            displayLiveTransactionsPage();
+        }
+    });
+
+    document.getElementById('itemsPerPage').addEventListener('change', (e) => {
+        itemsPerPage = parseInt(e.target.value);
+        currentPage = 1; // Reset to first page
+        displayLiveTransactionsPage();
+    });
+
     // Auto-refresh every 5 seconds
-    updateIntervals.push(setInterval(loadLiveTransactions, 5000));
+    updateIntervals.push(setInterval(() => {
+        const oldLength = allLiveTransactions.length;
+        loadLiveTransactions().then(() => {
+            // If new transactions arrived and we're on page 1, stay on page 1
+            // Otherwise maintain current page
+            if (currentPage === 1 || allLiveTransactions.length !== oldLength) {
+                displayLiveTransactionsPage();
+            }
+        });
+    }, 5000));
     updateIntervals.push(setInterval(loadTodayStats, 10000));
     updateIntervals.push(setInterval(loadSystemStatus, 30000));
 }
@@ -240,7 +294,7 @@ function renderUsers(users) {
     const tbody = document.getElementById('usersTable');
 
     if (users.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="text-center">No users found</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center">No users found</td></tr>';
         return;
     }
 
@@ -249,9 +303,17 @@ function renderUsers(users) {
             '<span class="badge-blocked">BLOCKED</span>' : 
             '<span class="badge-active">ACTIVE</span>';
         
+        const privacyBadge = user.privacy_protected ?
+            '<span class="badge-privacy">🔒 PROTECTED</span>' :
+            '<span class="badge-normal">📝 LOGGING</span>';
+        
         const blockBtn = user.blocked ?
             `<button class="action-btn btn-success" onclick="unblockUser('${user.card_number}')">Unblock</button>` :
             `<button class="action-btn btn-warning" onclick="blockUser('${user.card_number}')">Block</button>`;
+        
+        const privacyBtn = user.privacy_protected ?
+            `<button class="action-btn btn-secondary" onclick="togglePrivacy('${user.card_number}', '${user.name}', false)">Disable Privacy</button>` :
+            `<button class="action-btn btn-primary" onclick="togglePrivacy('${user.card_number}', '${user.name}', true)">Enable Privacy</button>`;
 
         return `
             <tr>
@@ -259,7 +321,9 @@ function renderUsers(users) {
                 <td>${user.card_number}</td>
                 <td>${user.id}</td>
                 <td>${statusBadge}</td>
+                <td>${privacyBadge}</td>
                 <td>
+                    ${privacyBtn}
                     ${blockBtn}
                     <button class="action-btn btn-danger" onclick="deleteUser('${user.card_number}', '${user.name}')">Delete</button>
                 </td>
@@ -292,6 +356,8 @@ function initUsers() {
         e.preventDefault();
         await addUser();
     });
+    
+    document.getElementById('privacyForm').addEventListener('submit', confirmPrivacyToggle);
 }
 
 async function addUser() {
@@ -364,93 +430,401 @@ async function deleteUser(cardNumber, name) {
 }
 
 // =========================
-// Analytics Functions
+// Advanced Analytics Functions
 // =========================
+let currentAnalyticsMode = 'all';
+let currentAnalyticsPeriod = 30;
+
 function initAnalytics() {
-    document.getElementById('analyticsSearchBtn').addEventListener('click', searchUserAnalytics);
-    document.getElementById('analyticsSearch').addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') searchUserAnalytics();
+    // Mode switcher
+    document.getElementById('analyticsMode').addEventListener('change', (e) => {
+        currentAnalyticsMode = e.target.value;
+        if (currentAnalyticsMode === 'all') {
+            document.getElementById('systemAnalytics').style.display = 'block';
+            document.getElementById('userAnalytics').style.display = 'none';
+            loadSystemAnalytics();
+        } else {
+            document.getElementById('systemAnalytics').style.display = 'none';
+            document.getElementById('userAnalytics').style.display = 'block';
+        }
     });
+    
+    // Period selector
+    document.getElementById('analyticsPeriod').addEventListener('change', (e) => {
+        currentAnalyticsPeriod = parseInt(e.target.value);
+        if (currentAnalyticsMode === 'all') {
+            loadSystemAnalytics();
+        }
+    });
+    
+    // Refresh button
+    document.getElementById('refreshAnalyticsBtn').addEventListener('click', () => {
+        if (currentAnalyticsMode === 'all') {
+            loadSystemAnalytics();
+        }
+    });
+    
+    // User report search
+    document.getElementById('userReportSearchBtn').addEventListener('click', generateUserReport);
+    document.getElementById('userReportSearch').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') generateUserReport();
+    });
+    
+    // Load initial data
+    loadSystemAnalytics();
 }
 
-async function searchUserAnalytics() {
-    const searchTerm = document.getElementById('analyticsSearch').value.trim();
-    if (!searchTerm) return;
-
-    // Load all users and transactions
-    const usersResult = await apiCall('/get_users');
-    const txResult = await apiCall('/get_transactions?limit=500');
-
-    if (!usersResult?.ok || !txResult?.ok) {
-        showNotification('Failed to load data', 'error');
+async function loadSystemAnalytics() {
+    const result = await apiCall(`/get_analytics?days=${currentAnalyticsPeriod}`);
+    if (!result || !result.ok) {
+        showNotification('Failed to load analytics', 'error');
         return;
     }
+    
+    const analytics = result.data.analytics;
+    
+    // Update summary cards
+    document.getElementById('analyticsTotal').textContent = analytics.total_transactions;
+    
+    const successRate = analytics.total_transactions > 0 
+        ? ((analytics.status_breakdown.granted / analytics.total_transactions) * 100).toFixed(1)
+        : 0;
+    document.getElementById('analyticsSuccessRate').textContent = successRate + '%';
+    
+    document.getElementById('analyticsUniqueUsers').textContent = analytics.unique_users;
+    
+    const avgPerDay = (analytics.total_transactions / analytics.period_days).toFixed(1);
+    document.getElementById('analyticsAvgPerDay').textContent = avgPerDay;
+    
+    // Render charts
+    renderHourlyChart(analytics.hourly_distribution);
+    renderStatusChart(analytics.status_breakdown);
+    renderReaderChart(analytics.reader_breakdown);
+    renderDailyChart(analytics.daily_distribution);
+    
+    // Update top users table
+    renderTopUsersTable(analytics.top_users);
+    
+    // Update insights
+    document.getElementById('insightPeakHour').textContent = formatHour(analytics.peak_hour);
+    document.getElementById('insightPeakDay').textContent = analytics.peak_day || 'N/A';
+    document.getElementById('insightBusiestReader').textContent = `Reader ${analytics.busiest_reader}`;
+}
 
-    const users = usersResult.data;
-    const transactions = txResult.data;
+function renderHourlyChart(hourlyData) {
+    const container = document.getElementById('hourlyChart');
+    const maxValue = Math.max(...Object.values(hourlyData), 1);
+    
+    let html = '<div class="bar-chart">';
+    for (let hour = 0; hour < 24; hour++) {
+        const value = hourlyData[hour.toString()] || 0;
+        const heightPercent = (value / maxValue) * 100;
+        html += `
+            <div class="bar-item">
+                <div class="bar" style="height: ${heightPercent}%">
+                    ${value > 0 ? `<span class="bar-value">${value}</span>` : ''}
+                </div>
+                <div class="bar-label">${hour}h</div>
+            </div>
+        `;
+    }
+    html += '</div>';
+    container.innerHTML = html;
+}
 
+function renderStatusChart(statusData) {
+    const container = document.getElementById('statusChart');
+    const total = statusData.granted + statusData.denied + statusData.blocked || 1;
+    
+    const html = `
+        <div class="pie-chart">
+            <div class="pie-segments">
+                <div class="pie-segment">
+                    <div class="pie-slice" style="background: #4CAF50;">${statusData.granted}</div>
+                    <div class="bar-label">Granted</div>
+                </div>
+                <div class="pie-segment">
+                    <div class="pie-slice" style="background: #f44336;">${statusData.denied}</div>
+                    <div class="bar-label">Denied</div>
+                </div>
+                <div class="pie-segment">
+                    <div class="pie-slice" style="background: #FF9800;">${statusData.blocked}</div>
+                    <div class="bar-label">Blocked</div>
+                </div>
+            </div>
+            <div class="pie-legend">
+                <div class="legend-item">
+                    <div class="legend-color" style="background: #4CAF50;"></div>
+                    <span>Granted: ${((statusData.granted/total)*100).toFixed(1)}%</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-color" style="background: #f44336;"></div>
+                    <span>Denied: ${((statusData.denied/total)*100).toFixed(1)}%</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-color" style="background: #FF9800;"></div>
+                    <span>Blocked: ${((statusData.blocked/total)*100).toFixed(1)}%</span>
+                </div>
+            </div>
+        </div>
+    `;
+    container.innerHTML = html;
+}
+
+function renderReaderChart(readerData) {
+    const container = document.getElementById('readerChart');
+    const maxValue = Math.max(readerData[1], readerData[2], readerData[3], 1);
+    
+    const html = `
+        <div class="bar-chart">
+            <div class="bar-item">
+                <div class="bar" style="height: ${(readerData[1]/maxValue)*100}%; background: linear-gradient(to top, #2196F3, #64B5F6);">
+                    ${readerData[1] > 0 ? `<span class="bar-value">${readerData[1]}</span>` : ''}
+                </div>
+                <div class="bar-label">Reader 1</div>
+            </div>
+            <div class="bar-item">
+                <div class="bar" style="height: ${(readerData[2]/maxValue)*100}%; background: linear-gradient(to top, #4CAF50, #81C784);">
+                    ${readerData[2] > 0 ? `<span class="bar-value">${readerData[2]}</span>` : ''}
+                </div>
+                <div class="bar-label">Reader 2</div>
+            </div>
+            <div class="bar-item">
+                <div class="bar" style="height: ${(readerData[3]/maxValue)*100}%; background: linear-gradient(to top, #FF9800, #FFB74D);">
+                    ${readerData[3] > 0 ? `<span class="bar-value">${readerData[3]}</span>` : ''}
+                </div>
+                <div class="bar-label">Reader 3</div>
+            </div>
+        </div>
+    `;
+    container.innerHTML = html;
+}
+
+function renderDailyChart(dailyData) {
+    const container = document.getElementById('dailyChart');
+    
+    // Sort days and take last 14 days
+    const sortedDays = Object.keys(dailyData).sort().slice(-14);
+    const maxValue = Math.max(...sortedDays.map(day => dailyData[day]), 1);
+    
+    if (sortedDays.length === 0) {
+        container.innerHTML = '<p style="text-align: center; color: #666;">No data available</p>';
+        return;
+    }
+    
+    let html = '<div class="bar-chart">';
+    sortedDays.forEach(day => {
+        const value = dailyData[day];
+        const heightPercent = (value / maxValue) * 100;
+        const label = day.substring(5); // MM-DD format
+        html += `
+            <div class="bar-item">
+                <div class="bar" style="height: ${heightPercent}%">
+                    ${value > 0 ? `<span class="bar-value">${value}</span>` : ''}
+                </div>
+                <div class="bar-label">${label}</div>
+            </div>
+        `;
+    });
+    html += '</div>';
+    container.innerHTML = html;
+}
+
+function renderTopUsersTable(topUsers) {
+    const tbody = document.getElementById('topUsersTable');
+    
+    if (!topUsers || topUsers.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center">No data available</td></tr>';
+        return;
+    }
+    
+    tbody.innerHTML = topUsers.map((user, index) => `
+        <tr>
+            <td>${index + 1}</td>
+            <td>${user.name}</td>
+            <td>${user.card}</td>
+            <td><strong>${user.count}</strong></td>
+            <td>
+                <button class="action-btn btn-primary" onclick="viewUserReport('${user.card}')">View Report</button>
+            </td>
+        </tr>
+    `).join('');
+}
+
+async function generateUserReport() {
+    const searchTerm = document.getElementById('userReportSearch').value.trim();
+    if (!searchTerm) {
+        showNotification('Please enter a name or card number', 'error');
+        return;
+    }
+    
     // Find user
+    const usersResult = await apiCall('/get_users');
+    if (!usersResult?.ok) {
+        showNotification('Failed to load users', 'error');
+        return;
+    }
+    
+    const users = usersResult.data;
     const user = users.find(u => 
         u.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
         u.card_number === searchTerm
     );
-
+    
     if (!user) {
         showNotification('User not found', 'error');
         return;
     }
+    
+    await viewUserReport(user.card_number);
+}
 
-    // Filter transactions for this user
-    const userTransactions = transactions.filter(tx => tx.card === user.card_number);
-
-    // Display results
-    document.getElementById('analyticsEmpty').style.display = 'none';
-    document.getElementById('analyticsResults').style.display = 'block';
-
-    // User info
-    const statusBadge = user.blocked ? 
+async function viewUserReport(cardNumber) {
+    // Switch to user mode if not already
+    if (currentAnalyticsMode !== 'user') {
+        document.getElementById('analyticsMode').value = 'user';
+        document.getElementById('systemAnalytics').style.display = 'none';
+        document.getElementById('userAnalytics').style.display = 'block';
+        currentAnalyticsMode = 'user';
+    }
+    
+    const result = await apiCall(`/get_user_report?card=${cardNumber}&days=${currentAnalyticsPeriod}`);
+    if (!result || !result.ok) {
+        showNotification(result?.data?.message || 'Failed to load user report', 'error');
+        return;
+    }
+    
+    const report = result.data.report;
+    
+    // Show results, hide empty state
+    document.getElementById('userReportResults').style.display = 'block';
+    document.getElementById('userReportEmpty').style.display = 'none';
+    
+    // Update user info
+    const statusBadge = report.user.blocked ? 
         '<span class="badge-blocked">BLOCKED</span>' : 
         '<span class="badge-active">ACTIVE</span>';
+    
+    document.getElementById('userReportInfo').innerHTML = `
+        <div class="user-info-item">
+            <label>Name</label>
+            <div class="value">${report.user.name}</div>
+        </div>
+        <div class="user-info-item">
+            <label>Card Number</label>
+            <div class="value">${report.user.card}</div>
+        </div>
+        <div class="user-info-item">
+            <label>User ID</label>
+            <div class="value">${report.user.id}</div>
+        </div>
+        <div class="user-info-item">
+            <label>Status</label>
+            <div class="value">${statusBadge}</div>
+        </div>
+    `;
+    
+    // Update summary
+    document.getElementById('userTotalAccess').textContent = report.summary.total_accesses;
+    document.getElementById('userGranted').textContent = report.summary.granted;
+    document.getElementById('userDenied').textContent = report.summary.denied;
+    document.getElementById('userAvgPerDay').textContent = report.summary.avg_per_day;
+    
+    // Render charts
+    renderUserHourlyChart(report.hourly_pattern);
+    renderUserReaderChart(report.reader_usage);
+    
+    // Update patterns
+    document.getElementById('userFavoriteHour').textContent = formatHour(report.patterns.favorite_hour);
+    document.getElementById('userMostUsedReader').textContent = `Reader ${report.patterns.most_used_reader}`;
+    document.getElementById('userFirstAccess').textContent = report.patterns.first_access 
+        ? formatTimestamp(report.patterns.first_access) : 'N/A';
+    document.getElementById('userLastAccess').textContent = report.patterns.last_access 
+        ? formatTimestamp(report.patterns.last_access) : 'N/A';
+    
+    // Render timeline
+    renderUserTimeline(report.timeline);
+}
 
-    document.getElementById('userInfo').innerHTML = `
-        <div class="user-info-grid">
-            <div class="user-info-item">
-                <label>Name</label>
-                <div class="value">${user.name}</div>
+function renderUserHourlyChart(hourlyData) {
+    const container = document.getElementById('userHourlyChart');
+    const maxValue = Math.max(...Object.values(hourlyData), 1);
+    
+    let html = '<div class="bar-chart">';
+    for (let hour = 0; hour < 24; hour++) {
+        const value = hourlyData[hour.toString()] || 0;
+        const heightPercent = (value / maxValue) * 100;
+        html += `
+            <div class="bar-item">
+                <div class="bar" style="height: ${heightPercent}%">
+                    ${value > 0 ? `<span class="bar-value">${value}</span>` : ''}
+                </div>
+                <div class="bar-label">${hour}h</div>
             </div>
-            <div class="user-info-item">
-                <label>Card Number</label>
-                <div class="value">${user.card_number}</div>
+        `;
+    }
+    html += '</div>';
+    container.innerHTML = html;
+}
+
+function renderUserReaderChart(readerData) {
+    const container = document.getElementById('userReaderChart');
+    const maxValue = Math.max(readerData[1], readerData[2], readerData[3], 1);
+    
+    const html = `
+        <div class="bar-chart">
+            <div class="bar-item">
+                <div class="bar" style="height: ${(readerData[1]/maxValue)*100}%; background: linear-gradient(to top, #2196F3, #64B5F6);">
+                    ${readerData[1] > 0 ? `<span class="bar-value">${readerData[1]}</span>` : ''}
+                </div>
+                <div class="bar-label">Reader 1</div>
             </div>
-            <div class="user-info-item">
-                <label>User ID</label>
-                <div class="value">${user.id}</div>
+            <div class="bar-item">
+                <div class="bar" style="height: ${(readerData[2]/maxValue)*100}%; background: linear-gradient(to top, #4CAF50, #81C784);">
+                    ${readerData[2] > 0 ? `<span class="bar-value">${readerData[2]}</span>` : ''}
+                </div>
+                <div class="bar-label">Reader 2</div>
             </div>
-            <div class="user-info-item">
-                <label>Status</label>
-                <div class="value">${statusBadge}</div>
+            <div class="bar-item">
+                <div class="bar" style="height: ${(readerData[3]/maxValue)*100}%; background: linear-gradient(to top, #FF9800, #FFB74D);">
+                    ${readerData[3] > 0 ? `<span class="bar-value">${readerData[3]}</span>` : ''}
+                </div>
+                <div class="bar-label">Reader 3</div>
             </div>
         </div>
     `;
-
-    // User activity
-    const tbody = document.getElementById('userActivityTable');
-    if (userTransactions.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="3" class="text-center">No activity found</td></tr>';
-    } else {
-        tbody.innerHTML = userTransactions.slice(0, 50).map(tx => {
-            const statusClass = tx.status === 'Access Granted' ? 'status-granted' :
-                              tx.status === 'Blocked' ? 'status-blocked' : 'status-denied';
-            return `
-                <tr>
-                    <td>${formatTimestamp(tx.timestamp)}</td>
-                    <td>Reader ${tx.reader}</td>
-                    <td><span class="status-badge-table ${statusClass}">${tx.status}</span></td>
-                </tr>
-            `;
-        }).join('');
-    }
+    container.innerHTML = html;
 }
+
+function renderUserTimeline(timeline) {
+    const tbody = document.getElementById('userTimelineTable');
+    
+    if (!timeline || timeline.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="3" class="text-center">No activity in selected period</td></tr>';
+        return;
+    }
+    
+    tbody.innerHTML = timeline.map(tx => {
+        const statusClass = tx.status === 'Access Granted' ? 'status-granted' :
+                          tx.status === 'Blocked' ? 'status-blocked' : 'status-denied';
+        return `
+            <tr>
+                <td>${formatTimestamp(tx.timestamp)}</td>
+                <td>Reader ${tx.reader}</td>
+                <td><span class="status-badge-table ${statusClass}">${tx.status}</span></td>
+            </tr>
+        `;
+    }).join('');
+}
+
+function formatHour(hour) {
+    const h = hour % 12 || 12;
+    const ampm = hour < 12 ? 'AM' : 'PM';
+    return `${h}:00 ${ampm}`;
+}
+
+// Make viewUserReport global for onclick handlers
+window.viewUserReport = viewUserReport;
 
 // =========================
 // Relay Control
@@ -542,11 +916,79 @@ function initConfiguration() {
         }
     });
     
+    // Save Tracking Settings button
+    document.getElementById('saveTrackingBtn').addEventListener('click', async () => {
+        await saveTrackingSettings();
+    });
+    
+    // Save Entity ID button
+    document.getElementById('saveEntityBtn').addEventListener('click', async () => {
+        await saveEntitySettings();
+    });
+    
     // Security form handler
     document.getElementById('securityForm').addEventListener('submit', async (e) => {
         e.preventDefault();
         await updateSecuritySettings();
     });
+}
+
+async function saveTrackingSettings() {
+    const newConfig = {
+        ...currentConfig,
+        scan_delay_seconds: parseInt(document.getElementById('scanDelay').value),
+        entry_exit_tracking: {
+            enabled: document.getElementById('entryExitEnabled').checked,
+            min_gap_seconds: parseInt(document.getElementById('entryExitGap').value)
+        }
+    };
+
+    const saveBtn = document.getElementById('saveTrackingBtn');
+    const originalText = saveBtn.innerHTML;
+    saveBtn.disabled = true;
+    saveBtn.innerHTML = '<span>Saving...</span>';
+
+    const result = await apiCall('/update_config', {
+        method: 'POST',
+        body: JSON.stringify({ config: newConfig })
+    });
+
+    saveBtn.disabled = false;
+    saveBtn.innerHTML = originalText;
+
+    if (result && result.ok) {
+        showNotification('Tracking settings saved successfully!', 'success');
+        currentConfig = newConfig;
+    } else {
+        showNotification(result?.data?.message || 'Failed to save tracking settings', 'error');
+    }
+}
+
+async function saveEntitySettings() {
+    const newConfig = {
+        ...currentConfig,
+        entity_id: document.getElementById('entityId').value.trim() || 'default_entity'
+    };
+
+    const saveBtn = document.getElementById('saveEntityBtn');
+    const originalText = saveBtn.innerHTML;
+    saveBtn.disabled = true;
+    saveBtn.innerHTML = '<span>Saving...</span>';
+
+    const result = await apiCall('/update_config', {
+        method: 'POST',
+        body: JSON.stringify({ config: newConfig })
+    });
+
+    saveBtn.disabled = false;
+    saveBtn.innerHTML = originalText;
+
+    if (result && result.ok) {
+        showNotification('Entity ID saved successfully!', 'success');
+        currentConfig = newConfig;
+    } else {
+        showNotification(result?.data?.message || 'Failed to save entity ID', 'error');
+    }
 }
 
 async function saveConfiguration() {
@@ -696,6 +1138,70 @@ function switchTab(tabName) {
 }
 
 // =========================
+// Privacy Protection Functions
+// =========================
+let pendingPrivacyChange = null;
+
+function togglePrivacy(cardNumber, name, enable) {
+    // Store pending change
+    pendingPrivacyChange = { cardNumber, name, enable };
+    
+    // Update modal
+    document.getElementById('privacyUserName').textContent = name;
+    document.getElementById('privacyUserCard').textContent = cardNumber;
+    document.getElementById('privacyAction').textContent = enable ? 
+        'Enable Privacy Protection (transactions will NOT be logged)' :
+        'Disable Privacy Protection (transactions will be logged normally)';
+    
+    // Clear password field
+    document.getElementById('privacyPassword').value = '';
+    
+    // Show modal
+    document.getElementById('privacyModal').classList.add('show');
+}
+
+async function confirmPrivacyToggle(e) {
+    e.preventDefault();
+    
+    if (!pendingPrivacyChange) return;
+    
+    const password = document.getElementById('privacyPassword').value;
+    const confirmBtn = document.getElementById('confirmPrivacyBtn');
+    const originalText = confirmBtn.innerHTML;
+    
+    confirmBtn.disabled = true;
+    confirmBtn.innerHTML = '<span>Confirming...</span>';
+    
+    const result = await apiCall('/toggle_privacy', {
+        method: 'POST',
+        body: JSON.stringify({
+            card_number: pendingPrivacyChange.cardNumber,
+            password: password,
+            enable: pendingPrivacyChange.enable
+        })
+    });
+    
+    confirmBtn.disabled = false;
+    confirmBtn.innerHTML = originalText;
+    
+    if (result && result.ok) {
+        showNotification(result.data.message || 'Privacy setting updated', 'success');
+        closePrivacyModal();
+        loadUsers();  // Refresh user list
+    } else {
+        showNotification(result?.data?.message || 'Failed to update privacy setting', 'error');
+    }
+}
+
+function closePrivacyModal() {
+    document.getElementById('privacyModal').classList.remove('show');
+    pendingPrivacyChange = null;
+}
+
+window.togglePrivacy = togglePrivacy;
+window.closePrivacyModal = closePrivacyModal;
+
+// =========================
 // Modal Functions
 // =========================
 function closeModal() {
@@ -744,6 +1250,12 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('addUserModal').addEventListener('click', (e) => {
         if (e.target.id === 'addUserModal') {
             closeModal();
+        }
+    });
+    
+    document.getElementById('privacyModal').addEventListener('click', (e) => {
+        if (e.target.id === 'privacyModal') {
+            closePrivacyModal();
         }
     });
 
