@@ -1,0 +1,863 @@
+#!/usr/bin/env python3
+# Pi Zero 2 W: lightweight, no image capture; local transaction storage + auto-purge
+import os, sys, time, json, hashlib, secrets, threading, logging, signal, base64
+from datetime import datetime, timedelta
+from functools import wraps
+from queue import Queue
+from collections import deque  # CHANGED: for thread-safe recent buffer pattern
+
+import pigpio
+import RPi.GPIO as GPIO
+from flask import Flask, request, jsonify, render_template, redirect, url_for
+from dotenv import load_dotenv
+
+# Optional Firebase
+db = None
+try:
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+    FROM_FIREBASE = True
+except Exception:
+    FROM_FIREBASE = False
+
+# =========================
+# Env & constants
+# =========================
+load_dotenv()
+BASE_DIR   = os.environ.get('BASE_DIR', '/home/pi/accessctl')
+os.makedirs(BASE_DIR, exist_ok=True)
+
+# File paths
+USER_DATA_FILE         = os.path.join(BASE_DIR, "users.json")
+BLOCKED_USERS_FILE     = os.path.join(BASE_DIR, "blocked_users.json")
+DAILY_STATS_FILE       = os.path.join(BASE_DIR, "daily_stats.json")
+
+# NEW: transaction directory (daily JSONL files)
+TX_DIR                 = os.path.join(BASE_DIR, "transactions")
+os.makedirs(TX_DIR, exist_ok=True)
+
+# Storage controls (for TX_DIR only)
+MAX_TX_STORAGE_GB          = float(os.environ.get("MAX_TX_STORAGE_GB", "16"))  # cap, e.g., 16 GB
+CLEANUP_FRACTION           = float(os.environ.get("CLEANUP_FRACTION", "0.5"))  # how much to free when cap exceeded
+TX_STORAGE_CHECK_INTERVAL  = int(os.environ.get("TX_STORAGE_CHECK_INTERVAL", "300"))  # seconds
+
+FIREBASE_CRED_FILE = os.environ.get('FIREBASE_CRED_FILE', "service.json")
+ENTITY_ID          = os.environ.get('ENTITY_ID', 'default_entity')
+
+LOG_FILE  = os.environ.get('LOG_FILE', os.path.join(BASE_DIR, 'access.log'))
+LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
+logging.basicConfig(filename=LOG_FILE, level=getattr(logging, LOG_LEVEL, logging.INFO),
+                    format="%(asctime)s %(levelname)s %(message)s")
+
+# Auth config
+ADMIN_USERNAME      = os.environ.get('ADMIN_USERNAME', 'admin')
+ADMIN_PASSWORD_HASH = os.environ.get('ADMIN_PASSWORD_HASH',
+                                     hashlib.sha256('admin123'.encode()).hexdigest())  # NOTE: unchanged per request
+API_KEY             = os.environ.get('API_KEY', 'your-api-key-change-this')
+SESSION_TTL_HOURS   = int(os.environ.get('SESSION_TTL_HOURS', '24'))
+
+# Rate-limit same card scans
+SCAN_DELAY_SECONDS  = int(os.environ.get("SCAN_DELAY_SECONDS", "60"))
+
+# GPIO Pins
+RELAY_1 = int(os.environ.get('RELAY_1', 25))
+RELAY_2 = int(os.environ.get('RELAY_2', 26))
+RELAY_3 = int(os.environ.get('RELAY_3', 27))
+
+D0_PIN_1 = int(os.environ.get('D0_PIN_1', 18))
+D1_PIN_1 = int(os.environ.get('D1_PIN_1', 23))
+D0_PIN_2 = int(os.environ.get('D0_PIN_2', 19))
+D1_PIN_2 = int(os.environ.get('D1_PIN_2', 24))
+D0_PIN_3 = int(os.environ.get('D0_PIN_3', 20))
+D1_PIN_3 = int(os.environ.get('D1_PIN_3', 21))
+
+# =========================
+# Helpers
+# =========================
+def atomic_write_json(path, data):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+def read_json_or_default(path, default):
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+# NOTE: password hashing left as-is per your request
+def hash_password(password:str) -> str:
+    return hashlib.sha256(password.encode()).hexdigest()
+
+def verify_password(password, hashed) -> bool:
+    return hash_password(password) == hashed
+
+def is_internet():
+    import urllib.request
+    try:
+        urllib.request.urlopen("http://clients3.google.com/generate_204", timeout=3)
+        return True
+    except Exception:
+        return False
+
+# =========================
+# Data stores (thread-safe)
+# =========================
+USERS_LOCK = threading.RLock()
+BLOCKED_LOCK = threading.RLock()
+ALLOWED_SET_LOCK = threading.RLock()
+BLOCKED_SET_LOCK = threading.RLock()
+
+users = read_json_or_default(USER_DATA_FILE, {})
+blocked_users = read_json_or_default(BLOCKED_USERS_FILE, {})
+ALLOWED_SET = set()
+BLOCKED_SET = set()
+
+def _card_str_to_int(s):
+    try: return int(s)
+    except: return None
+
+def _rebuild_allowed():
+    global ALLOWED_SET
+    with ALLOWED_SET_LOCK:
+        ALLOWED_SET = set()
+        for k in users.keys():
+            ci = _card_str_to_int(k)
+            if ci is not None:
+                ALLOWED_SET.add(ci)
+
+def _rebuild_blocked():
+    global BLOCKED_SET
+    with BLOCKED_SET_LOCK:
+        BLOCKED_SET = set()
+        for k, v in blocked_users.items():
+            if v:
+                ci = _card_str_to_int(k)
+                if ci is not None:
+                    BLOCKED_SET.add(ci)
+
+def load_local_users():
+    global users
+    with USERS_LOCK:
+        users = read_json_or_default(USER_DATA_FILE, {})
+        _rebuild_allowed()
+        return dict(users)
+
+def save_local_users(new_users):
+    global users
+    with USERS_LOCK:
+        users = dict(new_users)
+        atomic_write_json(USER_DATA_FILE, users)
+        _rebuild_allowed()
+
+def load_blocked_users():
+    global blocked_users
+    with BLOCKED_LOCK:
+        blocked_users = read_json_or_default(BLOCKED_USERS_FILE, {})
+        _rebuild_blocked()
+        return dict(blocked_users)
+
+def save_blocked_users(new_blocked):
+    global blocked_users
+    with BLOCKED_LOCK:
+        blocked_users = dict(new_blocked)
+        atomic_write_json(BLOCKED_USERS_FILE, blocked_users)
+        _rebuild_blocked()
+
+# =========================
+# Transaction local storage (daily JSONL) + purge
+# =========================
+def _tx_file_for_day(dt=None):
+    dt = dt or datetime.now()
+    return os.path.join(TX_DIR, f"transactions_{dt.strftime('%Y%m%d')}.jsonl")
+
+def append_local_transaction(tx: dict):
+    """Append a single JSON line to today's transaction file."""
+    path = _tx_file_for_day()
+    line = json.dumps(tx, separators=(",", ":"))  # compact
+    with open(path, "a") as f:
+        f.write(line + "\n")
+
+def get_tx_dir_size_bytes() -> int:
+    total = 0
+    try:
+        for name in os.listdir(TX_DIR):
+            fp = os.path.join(TX_DIR, name)
+            if os.path.isfile(fp):
+                total += os.path.getsize(fp)
+    except Exception as e:
+        logging.error(f"TX size error: {e}")
+    return total
+
+def purge_old_transactions(max_bytes: int, free_target_bytes: int):
+    """
+    Delete oldest files in TX_DIR until we have freed at least free_target_bytes.
+    Keeps today's file if possible.
+    """
+    try:
+        files = []
+        today_name = os.path.basename(_tx_file_for_day())
+        for name in os.listdir(TX_DIR):
+            if not name.endswith(".jsonl"):
+                continue
+            fp = os.path.join(TX_DIR, name)
+            if not os.path.isfile(fp):
+                continue
+            mtime = os.path.getmtime(fp)
+            size = os.path.getsize(fp)
+            files.append((mtime, size, fp, name))
+
+        # Oldest first
+        files.sort(key=lambda x: x[0])
+
+        freed = 0
+        for _, size, fp, name in files:
+            # Try not to delete today's active file unless necessary
+            if name == today_name and freed < free_target_bytes:
+                continue
+            try:
+                os.remove(fp)
+                freed += size
+                logging.info(f"Purged TX file: {name} ({size/1024/1024:.2f} MB)")
+                if freed >= free_target_bytes:
+                    break
+            except Exception as e:
+                logging.error(f"Purge error removing {name}: {e}")
+
+        logging.info(f"TX purge completed. Freed ~{freed/1024/1024:.2f} MB")
+    except Exception as e:
+        logging.error(f"TX purge failure: {e}")
+
+def tx_storage_monitor_worker():
+    """Background worker that enforces MAX_TX_STORAGE_GB for TX_DIR."""
+    max_bytes = int(MAX_TX_STORAGE_GB * 1024 * 1024 * 1024)
+    interval = max(60, TX_STORAGE_CHECK_INTERVAL)  # at least once/min
+    while True:
+        try:
+            while True:
+                total = get_tx_dir_size_bytes()
+                if total <= max_bytes:
+                    break
+                free_target_bytes = min(total - max_bytes, int(max_bytes * CLEANUP_FRACTION))
+                logging.warning(
+                    f"TX storage exceeded cap ({total/1024/1024/1024:.2f} GB > {MAX_TX_STORAGE_GB:.2f} GB). "
+                    f"Purging oldest ~{free_target_bytes/1024/1024/1024:.2f} GB…"
+                )
+                purge_old_transactions(max_bytes, free_target_bytes)
+        except Exception as e:
+            logging.error(f"TX storage monitor error: {e}")
+        time.sleep(interval)
+
+# =========================
+# Optional Firebase Sync (reads from local JSONL not required; we push live)
+# =========================
+if FROM_FIREBASE and os.path.exists(FIREBASE_CRED_FILE):
+    try:
+        cred = credentials.Certificate(FIREBASE_CRED_FILE)
+        firebase_admin.initialize_app(cred)
+        db = firestore.client()
+        logging.info("Firebase initialized")
+    except Exception as e:
+        logging.error(f"Firebase init failed: {e}")
+        db = None
+else:
+    db = None
+    logging.info("Firebase disabled (no creds or library missing)")
+
+# =========================
+# Simple stats
+# =========================
+def update_daily_stats(status):
+    try:
+        today = datetime.now().strftime("%Y-%m-%d")
+        stats = read_json_or_default(DAILY_STATS_FILE, {})
+        if today not in stats:
+            stats[today] = {"date":today,"valid_entries":0,"invalid_entries":0,"blocked_entries":0}
+        if status == "Access Granted":
+            stats[today]['valid_entries'] += 1
+        elif status == "Access Denied":
+            stats[today]['invalid_entries'] += 1
+        elif status == "Blocked":
+            stats[today]['blocked_entries'] += 1
+        atomic_write_json(DAILY_STATS_FILE, stats)
+    except Exception as e:
+        logging.error(f"daily stats error: {e}")
+
+def _ts_to_epoch(ts):
+    try:
+        if hasattr(ts, "timestamp"): return float(ts.timestamp())
+        return float(ts)
+    except Exception:
+        return time.time()
+
+# =========================
+# Rate limiter
+# =========================
+class ScanRateLimiter:
+    def __init__(self, delay=60):
+        self.delay = delay
+        self.last = {}
+        self.lock = threading.Lock()
+    def should_process(self, card_int):
+        now = time.time()
+        with self.lock:
+            t = self.last.get(card_int, 0)
+            if now - t >= self.delay:
+                self.last[card_int] = now
+                return True
+            return False
+
+rate_limiter = ScanRateLimiter(SCAN_DELAY_SECONDS)
+
+# =========================
+# pigpio + Wiegand
+# =========================
+class WiegandDecoder:
+    def __init__(self, pi, d0, d1, callback, timeout_ms=25, expected_bits=26):
+        self.pi = pi; self.d0=d0; self.d1=d1
+        self.callback = callback
+        self.timeout_ms = timeout_ms
+        self.expected_bits = expected_bits
+        self.value=0; self.bits=0; self.last_tick=None
+
+        pi.set_mode(d0, pigpio.INPUT)
+        pi.set_mode(d1, pigpio.INPUT)
+        pi.set_pull_up_down(d0, pigpio.PUD_UP)
+        pi.set_pull_up_down(d1, pigpio.PUD_UP)
+
+        self.cb0 = pi.callback(d0, pigpio.FALLING_EDGE, self._d0)
+        self.cb1 = pi.callback(d1, pigpio.FALLING_EDGE, self._d1)
+
+    def _d0(self, gpio, level, tick): self._bit(0, tick)
+    def _d1(self, gpio, level, tick): self._bit(1, tick)
+
+    def _bit(self, bit, tick):
+        if self.last_tick is not None and pigpio.tickDiff(self.last_tick, tick) > self.timeout_ms*1000:
+            self.value=0; self.bits=0
+        self.value = (self.value<<1)|bit
+        self.bits += 1
+        self.last_tick = tick
+        if self.bits == self.expected_bits:
+            try: self.callback(self.bits, self.value)
+            finally:
+                self.value=0; self.bits=0
+
+    def cancel(self):
+        try: self.cb0.cancel()
+        except: pass
+        try: self.cb1.cancel()
+        except: pass
+
+def _extract_wiegand(bits, value):
+    """CHANGED: Add basic parity validation for 26-bit; pass-through for 34-bit."""
+    b = f"{value:0{bits}b}"
+    if bits == 26:
+        data = b[1:25]
+        # Even parity for first 12, odd parity for last 12 (typical 26-bit)
+        even_ok = (data[:12].count('1') % 2 == 0) == (b[0] == '0')
+        odd_ok  = (data[12:].count('1') % 2 == 1) == (b[-1] == '1')
+        if not (even_ok and odd_ok):
+            return None
+        return int(data, 2)
+    elif bits == 34:
+        # Parity schemes vary; keep as-is unless you know the scheme
+        data = b[1:33]
+        return int(data, 2)
+    return None
+
+# =========================
+# Relays + access handling
+# =========================
+try:
+    GPIO.setmode(GPIO.BCM)
+    for r in (RELAY_1, RELAY_2, RELAY_3):
+        GPIO.setup(r, GPIO.OUT)
+        GPIO.output(r, GPIO.HIGH)  # default closed
+except Exception as e:
+    logging.error(f"GPIO init failed: {e}")
+
+def pulse_relay(relay_gpio, seconds=1.0):
+    try:
+        GPIO.output(relay_gpio, GPIO.LOW)
+        time.sleep(seconds)
+        GPIO.output(relay_gpio, GPIO.HIGH)
+    except Exception as e:
+        logging.error(f"Relay error: {e}")
+
+def operate_relay(action, relay_gpio):
+    if action == "open_hold":
+        GPIO.output(relay_gpio, GPIO.LOW)
+    elif action == "close_hold":
+        GPIO.output(relay_gpio, GPIO.HIGH)
+    elif action in ("normal","normal_rfid"):
+        threading.Thread(target=pulse_relay, args=(relay_gpio,1.0), daemon=True).start()
+
+# CHANGED: thread-safe in-memory buffers
+RECENT_LOCK = threading.RLock()
+recent_transactions = deque(maxlen=200)
+
+transaction_queue = Queue()
+
+def handle_access(bits, value, reader_id):
+    if bits not in (26,34): return
+    card_int = _extract_wiegand(bits, value)
+    if card_int is None:
+        logging.warning("Wiegand parity failed; dropping read")
+        return
+
+    if not rate_limiter.should_process(card_int):
+        logging.info(f"Duplicate ignored: {card_int}")
+        return
+
+    relay = RELAY_1 if reader_id==1 else (RELAY_2 if reader_id==2 else RELAY_3)
+
+    with BLOCKED_SET_LOCK:
+        is_blocked = card_int in BLOCKED_SET
+    with ALLOWED_SET_LOCK:
+        is_allowed = card_int in ALLOWED_SET
+
+    if is_blocked:
+        status = "Blocked"; name = "Blocked"
+    elif is_allowed:
+        with USERS_LOCK:
+            u = users.get(str(card_int))
+            name = u.get("name","Unknown") if u else "Unknown"
+        status = "Access Granted"
+        operate_relay("normal_rfid", relay)
+    else:
+        status = "Access Denied"; name = "Unknown"
+
+    ts = int(time.time())
+    tx = {"name":name, "card":str(card_int), "reader":reader_id,
+          "status":status, "timestamp":ts}
+
+    # Persist locally (append to JSONL) and update stats
+    try:
+        append_local_transaction(tx)
+    except Exception as e:
+        logging.error(f"append_local_transaction error: {e}")
+    update_daily_stats(status)
+
+    # Enqueue for optional cloud upload
+    try:
+        transaction_queue.put(tx)
+    except Exception as e:
+        logging.error(f"queue put error: {e}")
+
+    # light in-memory buffer for UI
+    with RECENT_LOCK:
+        recent_transactions.append(tx)
+
+# =========================
+# Background workers
+# =========================
+def transaction_uploader():
+    """Upload to Firebase if available; otherwise local-only (already appended)."""
+    while True:
+        tx = transaction_queue.get()
+        try:
+            if db is not None and is_internet():
+                try:
+                    # CHANGED: avoid collisions by adding a short nonce
+                    ts_id = str(tx.get("timestamp", int(time.time())))
+                    doc_id = f"{ts_id}-{secrets.token_hex(4)}"
+                    db.collection("entities").document(ENTITY_ID)\
+                        .collection("transactions").document(doc_id).set(tx)
+                except Exception as e:
+                    # We already have local copy; just log
+                    logging.warning(f"Firebase upload failed: {e}")
+            # else: offline, nothing to do (local already stored)
+        finally:
+            transaction_queue.task_done()
+
+def housekeeping_worker():
+    """Session cleanup + optional sync hook."""
+    while True:
+        try:
+            cleanup_expired_sessions()
+        except Exception as e:
+            logging.error(f"housekeeping: {e}")
+        time.sleep(300)  # 5 min
+
+# =========================
+# Auth / sessions
+# =========================
+app = Flask(__name__)
+app.secret_key = os.environ.get('SESSION_SECRET', secrets.token_hex(32))
+active_sessions = {}
+SESS_LOCK = threading.RLock()  # CHANGED: guard session map
+
+def generate_session_token():
+    return secrets.token_urlsafe(32)
+
+def cleanup_expired_sessions():
+    now = datetime.now()
+    with SESS_LOCK:
+        expired = [t for t,v in active_sessions.items() if now>v['expires']]
+        for t in expired:
+            active_sessions.pop(t, None)
+
+def is_authenticated():
+    token = request.headers.get('Authorization','').replace('Bearer ','')
+    with SESS_LOCK:
+        return token in active_sessions
+
+def require_auth(f):
+    @wraps(f)
+    def _w(*a,**k):
+        if not is_authenticated():
+            return jsonify({"status":"error","message":"Authentication required"}), 401
+        return f(*a,**k)
+    return _w
+
+def require_api_key(f):
+    @wraps(f)
+    def _w(*a,**k):
+        if request.headers.get('X-API-Key') != API_KEY:
+            return jsonify({"status":"error","message":"Invalid API key"}), 401
+        return f(*a,**k)
+    return _w
+
+def require_both(f):
+    """CHANGED: Defense-in-depth for mutating routes (API key + session)."""
+    @wraps(f)
+    def _w(*a,**k):
+        if request.headers.get('X-API-Key') != API_KEY:
+            return jsonify({"status":"error","message":"Invalid API key"}), 401
+        if not is_authenticated():
+            return jsonify({"status":"error","message":"Authentication required"}), 401
+        return f(*a,**k)
+    return _w
+
+# =========================
+# Flask routes (lean)
+# =========================
+@app.route("/")
+def home(): return redirect(url_for('login_page'))
+
+@app.route("/setup")
+def setup_page(): return render_template("setup.html") if os.path.exists("templates/setup.html") else "Setup page not found"
+
+@app.route("/login")
+def login_page(): return render_template("login.html") if os.path.exists("templates/login.html") else "OK"
+
+@app.route("/login", methods=["POST"])
+def login():
+    try:
+        data = request.get_json(force=True)
+        username = data.get("username")
+        password = data.get("password")
+        if username==ADMIN_USERNAME and verify_password(password, ADMIN_PASSWORD_HASH):
+            token = generate_session_token()
+            with SESS_LOCK:
+                active_sessions[token] = {
+                    "username": username,
+                    "login_time": datetime.now(),
+                    "expires": datetime.now()+timedelta(hours=SESSION_TTL_HOURS)
+                }
+            return jsonify({"status":"success","token":token})
+        return jsonify({"status":"error","message":"Invalid credentials"}), 401
+    except Exception as e:
+        logging.error(f"login error: {e}")
+        return jsonify({"status":"error","message":"Login failed"}), 500
+
+@app.route("/logout", methods=["POST"])
+@require_auth
+def logout():
+    token = request.headers.get('Authorization','').replace('Bearer ','')
+    with SESS_LOCK:
+        active_sessions.pop(token, None)
+    return jsonify({"status":"success"})
+
+@app.route("/status")
+def status():
+    try:
+        pigpio_ok = bool(pi and pi.connected)
+    except:
+        pigpio_ok = False
+    try:
+        readers_ok = all(x is not None for x in (wiegand1, wiegand2, wiegand3))
+    except:
+        readers_ok = False
+    return jsonify({
+        "system":"online",
+        "timestamp": datetime.now().isoformat(),
+        "components":{
+            "firebase": db is not None,
+            "pigpio": pigpio_ok,
+            "rfid_readers": readers_ok,
+            "internet": is_internet()
+        },
+        "storage":{
+            "tx_dir_gb": round(get_tx_dir_size_bytes()/1024/1024/1024, 3),
+            "cap_gb": MAX_TX_STORAGE_GB,
+            "cleanup_fraction": CLEANUP_FRACTION
+        },
+        "files":{
+            "users": os.path.exists(USER_DATA_FILE),
+            "blocked": os.path.exists(BLOCKED_USERS_FILE),
+            "daily_stats": os.path.exists(DAILY_STATS_FILE)
+        }
+    })
+
+# --- Users ---
+@app.route("/get_users", methods=["GET"])
+@require_auth
+def get_users():
+    u = load_local_users()
+    b = load_blocked_users()
+    out = []
+    for card, data in u.items():
+        out.append({"card_number":card,
+                    "id":data.get("id",""),
+                    "name":data.get("name",""),
+                    "ref_id":data.get("ref_id",""),
+                    "blocked": b.get(card, False)})
+    out.sort(key=lambda x: x["name"].lower())
+    return jsonify(out)
+
+@app.route("/add_user", methods=["POST"])
+@require_both  # CHANGED: both API key and session
+def add_user():
+    try:
+        data = request.get_json(force=True)
+        card = str(data.get("card_number","")).strip()
+        uid  = data.get("id","")
+        name = data.get("name","")
+        if not (card.isdigit() and uid and name):
+            return jsonify({"status":"error","message":"card_number,id,name required"}), 400
+        curr = load_local_users()
+        curr[card] = {"id":uid, "name":name, "card_number":card, "ref_id": data.get("ref_id","")}
+        save_local_users(curr)
+        return jsonify({"status":"success"})
+    except Exception as e:
+        return jsonify({"status":"error","message":str(e)}), 500
+
+@app.route("/delete_user", methods=["POST"])
+@require_both  # CHANGED
+def delete_user():
+    try:
+        data = request.get_json(force=True)
+        card = str(data.get("card_number","")).strip()
+        curr = load_local_users()
+        if card in curr:
+            curr.pop(card)
+            save_local_users(curr)
+            return jsonify({"status":"success"})
+        return jsonify({"status":"error","message":"not found"}), 404
+    except Exception as e:
+        return jsonify({"status":"error","message":str(e)}), 500
+
+# --- Block/Unblock ---
+@app.route("/block_user", methods=["POST"])
+@require_both  # CHANGED
+def block_user():
+    data = request.get_json(force=True)
+    card = str(data.get("card_number","")).strip()
+    b = load_blocked_users()
+    b[card] = True
+    save_blocked_users(b)
+    return jsonify({"status":"success"})
+
+@app.route("/unblock_user", methods=["POST"])
+@require_both  # CHANGED
+def unblock_user():
+    data = request.get_json(force=True)
+    card = str(data.get("card_number","")).strip()
+    b = load_blocked_users()
+    if card in b: b.pop(card)
+    save_blocked_users(b)
+    return jsonify({"status":"success"})
+
+# --- Transactions (latest from memory + quick tail read) ---
+def tail_transactions(limit=50):
+    """
+    Return newest -> oldest. Fast path from in-memory deque.
+    Fallback reads last ~256KB from newest files.
+    """
+    with RECENT_LOCK:
+        if len(recent_transactions) >= limit:
+            out = list(recent_transactions)[-limit:]
+            return list(reversed(out))  # newest -> oldest
+
+    files = [n for n in os.listdir(TX_DIR) if n.endswith(".jsonl")]
+    files.sort(reverse=True)  # newest file first
+    acc = []
+    for name in files:
+        try:
+            with open(os.path.join(TX_DIR, name), "rb") as f:
+                f.seek(0, os.SEEK_END)
+                sz = f.tell()
+                chunk = 262144
+                pos = max(0, sz - chunk)
+                f.seek(pos, os.SEEK_SET)
+                data = f.read().decode("utf-8", errors="ignore").splitlines()
+                # iterate from end to get newest first
+                for line in reversed(data):
+                    try:
+                        acc.append(json.loads(line))
+                        if len(acc) >= limit:
+                            return acc
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return acc
+
+@app.route("/get_transactions", methods=["GET"])
+@require_auth
+def get_transactions():
+    try:
+        limit = int(request.args.get("limit", 50))
+        return jsonify(tail_transactions(limit))
+    except Exception as e:
+        return jsonify({"status":"error","message":str(e)}), 500
+
+@app.route("/get_today_stats", methods=["GET"])
+@require_auth
+def get_today_stats():
+    try:
+        today = datetime.now().strftime("%Y-%m-%d")
+        stats = {"total":0,"granted":0,"denied":0,"blocked":0}
+        rows = read_json_or_default(DAILY_STATS_FILE, {})
+        if today in rows:
+            r = rows[today]
+            stats["granted"] = r.get("valid_entries",0)
+            stats["denied"]  = r.get("invalid_entries",0)
+            stats["blocked"] = r.get("blocked_entries",0)
+            stats["total"]   = stats["granted"]+stats["denied"]+stats["blocked"]
+        return jsonify(stats)
+    except Exception as e:
+        return jsonify({"status":"error","message":str(e)}), 500
+
+# --- Relays ---
+@app.route("/relay", methods=["POST"])
+@require_both  # CHANGED
+def relay():
+    data = request.get_json(force=True)
+    action = data.get("action","normal")
+    relay_num = int(data.get("relay",1))
+    relay_gpio = RELAY_1 if relay_num==1 else (RELAY_2 if relay_num==2 else RELAY_3)
+    operate_relay(action, relay_gpio)
+    return jsonify({"status":"success","message":f"relay {relay_num}:{action}"})
+
+# --- Health ---
+@app.route("/health_check", methods=["GET"])
+def health_check():
+    try:
+        pigpio_ok = bool(pi and pi.connected)
+    except:
+        pigpio_ok = False
+    return jsonify({
+        "internet": is_internet(),
+        "firebase": db is not None,
+        "pigpio": pigpio_ok
+    })
+
+# --- Dashboard ---
+@app.route("/dashboard")
+def dashboard():
+    return render_template("dashboard.html") if os.path.exists("templates/dashboard.html") else redirect(url_for('login_page'))
+
+# --- CSV Export ---
+@app.route("/download_transactions_csv", methods=["GET"])
+@require_auth
+def download_transactions_csv():
+    try:
+        limit = int(request.args.get("limit", 500))
+        transactions = tail_transactions(limit)
+        
+        # Generate CSV
+        csv_lines = ["Timestamp,Name,Card Number,Reader,Status"]
+        for tx in transactions:
+            timestamp = datetime.fromtimestamp(tx.get("timestamp", 0)).strftime("%Y-%m-%d %H:%M:%S")
+            name = tx.get("name", "").replace(",", ";")  # Escape commas
+            card = tx.get("card", "")
+            reader = tx.get("reader", "")
+            status = tx.get("status", "")
+            csv_lines.append(f'{timestamp},{name},{card},{reader},{status}')
+        
+        csv_content = "\n".join(csv_lines)
+        return jsonify({"status": "success", "csv": csv_content})
+    except Exception as e:
+        logging.error(f"CSV export error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+# =========================
+# Startup (pigpio, readers, threads)
+# =========================
+pi = None
+wiegand1 = wiegand2 = wiegand3 = None
+
+def cleanup():
+    try:
+        if wiegand1: wiegand1.cancel()
+        if wiegand2: wiegand2.cancel()
+        if wiegand3: wiegand3.cancel()
+    except: pass
+    try:
+        if pi: pi.stop()
+    except: pass
+    try:
+        GPIO.cleanup()
+    except: pass
+
+def _sigterm(*_):
+    cleanup()
+    sys.exit(0)
+
+def main():
+    global pi, wiegand1, wiegand2, wiegand3
+    # Trap SIGTERM (systemd)
+    signal.signal(signal.SIGTERM, _sigterm)
+
+    # Load sets at boot
+    load_local_users()
+    load_blocked_users()
+
+    # pigpio
+    try:
+        pi = pigpio.pi()
+        if not pi.connected:
+            os.system("sudo pigpiod")
+            time.sleep(0.3)
+            pi = pigpio.pi()
+            if not pi.connected:
+                print("pigpio daemon not running. Start with: sudo pigpiod")
+                sys.exit(1)
+    except Exception as e:
+        print(f"pigpio init failed: {e}")
+        sys.exit(1)
+
+    # Readers (bits configurable)
+    bits1 = int(os.environ.get('WIEGAND_BITS_READER_1', '26'))
+    bits2 = int(os.environ.get('WIEGAND_BITS_READER_2', '26'))
+    bits3 = int(os.environ.get('WIEGAND_BITS_READER_3', '26'))
+    t_ms  = int(os.environ.get('WIEGAND_TIMEOUT_MS', '25'))
+
+    wiegand1 = WiegandDecoder(pi, D0_PIN_1, D1_PIN_1, lambda b,v: handle_access(b,v,1), timeout_ms=t_ms, expected_bits=bits1)
+    wiegand2 = WiegandDecoder(pi, D0_PIN_2, D1_PIN_2, lambda b,v: handle_access(b,v,2), timeout_ms=t_ms, expected_bits=bits2)
+    wiegand3 = WiegandDecoder(pi, D0_PIN_3, D1_PIN_3, lambda b,v: handle_access(b,v,3), timeout_ms=t_ms, expected_bits=bits3)
+
+    # Workers
+    threading.Thread(target=transaction_uploader, daemon=True).start()
+    threading.Thread(target=housekeeping_worker,   daemon=True).start()
+    threading.Thread(target=tx_storage_monitor_worker, daemon=True).start()
+
+    # Flask
+    host = os.environ.get('FLASK_HOST','0.0.0.0')
+    port = int(os.environ.get('FLASK_PORT','5001'))
+    debug= os.environ.get('FLASK_DEBUG','false').lower()=='true'
+    try:
+        print("Access controller ready. Waiting for Wiegand scans…")
+        app.run(host=host, port=port, debug=debug, threaded=True)
+    finally:
+        cleanup()
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        cleanup()
