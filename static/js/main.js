@@ -471,6 +471,180 @@ async function controlRelay(relayNum, action) {
     }
 }
 
+// =========================
+// Configuration Management
+// =========================
+let currentConfig = null;
+
+async function loadConfiguration() {
+    const result = await apiCall('/get_config');
+    if (!result || !result.ok) {
+        showNotification('Failed to load configuration', 'error');
+        return;
+    }
+
+    currentConfig = result.data.config;
+    displayConfiguration(currentConfig);
+}
+
+function displayConfiguration(config) {
+    // Set reader bit selections
+    document.getElementById('reader1Bits').value = config.wiegand_bits.reader_1;
+    document.getElementById('reader2Bits').value = config.wiegand_bits.reader_2;
+    document.getElementById('reader3Bits').value = config.wiegand_bits.reader_3;
+
+    // Display current values
+    document.querySelector('#reader1Status .current-bits').textContent = config.wiegand_bits.reader_1;
+    document.querySelector('#reader2Status .current-bits').textContent = config.wiegand_bits.reader_2;
+    document.querySelector('#reader3Status .current-bits').textContent = config.wiegand_bits.reader_3;
+
+    // Duplicate prevention & tracking
+    document.getElementById('scanDelay').value = config.scan_delay_seconds;
+    document.getElementById('entryExitEnabled').checked = config.entry_exit_tracking.enabled;
+    document.getElementById('entryExitGap').value = config.entry_exit_tracking.min_gap_seconds;
+    
+    // Show/hide entry/exit gap setting based on enabled state
+    const gapGroup = document.getElementById('entryExitGapGroup');
+    if (config.entry_exit_tracking.enabled) {
+        gapGroup.style.display = 'block';
+    } else {
+        gapGroup.style.display = 'none';
+    }
+    
+    // Entity configuration
+    document.getElementById('entityId').value = config.entity_id || 'default_entity';
+    
+    // Advanced RFID settings
+    document.getElementById('wiegandTimeout').value = config.wiegand_timeout_ms;
+}
+
+function initConfiguration() {
+    loadConfiguration();
+
+    document.getElementById('configForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        await saveConfiguration();
+    });
+
+    document.getElementById('resetConfigBtn').addEventListener('click', () => {
+        if (currentConfig) {
+            displayConfiguration(currentConfig);
+        }
+    });
+    
+    // Entry/Exit toggle handler
+    document.getElementById('entryExitEnabled').addEventListener('change', (e) => {
+        const gapGroup = document.getElementById('entryExitGapGroup');
+        if (e.target.checked) {
+            gapGroup.style.display = 'block';
+        } else {
+            gapGroup.style.display = 'none';
+        }
+    });
+    
+    // Security form handler
+    document.getElementById('securityForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        await updateSecuritySettings();
+    });
+}
+
+async function saveConfiguration() {
+    const newConfig = {
+        wiegand_bits: {
+            reader_1: parseInt(document.getElementById('reader1Bits').value),
+            reader_2: parseInt(document.getElementById('reader2Bits').value),
+            reader_3: parseInt(document.getElementById('reader3Bits').value)
+        },
+        wiegand_timeout_ms: parseInt(document.getElementById('wiegandTimeout').value),
+        scan_delay_seconds: parseInt(document.getElementById('scanDelay').value),
+        entry_exit_tracking: {
+            enabled: document.getElementById('entryExitEnabled').checked,
+            min_gap_seconds: parseInt(document.getElementById('entryExitGap').value)
+        },
+        entity_id: document.getElementById('entityId').value.trim() || 'default_entity'
+    };
+
+    const saveBtn = document.getElementById('saveConfigBtn');
+    const originalText = saveBtn.innerHTML;
+    saveBtn.disabled = true;
+    saveBtn.innerHTML = '<span>Saving...</span>';
+
+    const result = await apiCall('/update_config', {
+        method: 'POST',
+        body: JSON.stringify({ config: newConfig })
+    });
+
+    saveBtn.disabled = false;
+    saveBtn.innerHTML = originalText;
+
+    if (result && result.ok) {
+        showNotification(result.data.message || 'Configuration saved successfully', 'success');
+        currentConfig = newConfig;
+        displayConfiguration(newConfig);
+    } else {
+        showNotification(result?.data?.message || 'Failed to save configuration', 'error');
+    }
+}
+
+async function updateSecuritySettings() {
+    const newPassword = document.getElementById('newPassword').value;
+    const confirmPassword = document.getElementById('confirmPassword').value;
+    const newApiKey = document.getElementById('newApiKey').value;
+    
+    // Validate passwords match if provided
+    if (newPassword && newPassword !== confirmPassword) {
+        showNotification('Passwords do not match', 'error');
+        return;
+    }
+    
+    // Check if at least one field is provided
+    if (!newPassword && !newApiKey) {
+        showNotification('Please enter a new password or API key', 'error');
+        return;
+    }
+    
+    // Confirm security change
+    if (!confirm('Are you sure you want to update security settings? You will need to update your saved credentials.')) {
+        return;
+    }
+    
+    const updateBtn = document.getElementById('updateSecurityBtn');
+    const originalText = updateBtn.innerHTML;
+    updateBtn.disabled = true;
+    updateBtn.innerHTML = '<span>Updating...</span>';
+    
+    const data = {};
+    if (newPassword) data.new_password = newPassword;
+    if (newApiKey) data.new_api_key = newApiKey;
+    
+    const result = await apiCall('/update_security', {
+        method: 'POST',
+        body: JSON.stringify(data)
+    });
+    
+    updateBtn.disabled = false;
+    updateBtn.innerHTML = originalText;
+    
+    if (result && result.ok) {
+        showNotification(result.data.message || 'Security settings updated!', 'success');
+        
+        // Clear form
+        document.getElementById('newPassword').value = '';
+        document.getElementById('confirmPassword').value = '';
+        document.getElementById('newApiKey').value = '';
+        
+        // If API key changed, show reminder
+        if (newApiKey) {
+            setTimeout(() => {
+                alert('IMPORTANT: Update your API key in localStorage!\n\n1. Press F12\n2. Console tab\n3. Run: setApiKey(\'' + newApiKey + '\')');
+            }, 500);
+        }
+    } else {
+        showNotification(result?.data?.message || 'Failed to update security settings', 'error');
+    }
+}
+
 // Make it global for onclick handlers
 window.controlRelay = controlRelay;
 window.blockUser = blockUser;
@@ -514,6 +688,9 @@ function switchTab(tabName) {
             break;
         case 'analytics':
             initAnalytics();
+            break;
+        case 'config':
+            initConfiguration();
             break;
     }
 }

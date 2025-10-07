@@ -64,6 +64,15 @@
                     </svg>
                     <span>Relay Control</span>
                 </a>
+                
+                <a href="#" class="nav-item" data-tab="config">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="12" cy="12" r="3"></circle>
+                        <path d="M12 1v6m0 6v6m-8-8h6m6 0h6"></path>
+                        <path d="M17.8 4.2l-4.2 4.2m-3.2 0L6.2 4.2m11.6 15.6l-4.2-4.2m-3.2 0l-4.2 4.2"></path>
+                    </svg>
+                    <span>Configuration</span>
+                </a>
             </nav>
             
             <div class="sidebar-footer">
@@ -356,6 +365,181 @@
                             <button class="btn btn-danger btn-block" onclick="controlRelay(3, 'close_hold')">Close & Hold</button>
                         </div>
                     </div>
+                </div>
+            </div>
+
+            <!-- Configuration Tab -->
+            <div class="tab-content" id="configTab">
+                <div class="page-header">
+                    <h1>System Configuration</h1>
+                </div>
+
+                <div class="card">
+                    <h3>RFID Reader Configuration</h3>
+                    <p style="color: #666; margin-bottom: 20px;">Configure the Wiegand protocol bit format for each RFID reader. Changes take effect immediately and will reinitialize the readers.</p>
+                    
+                    <div class="warning" style="margin-bottom: 20px;">
+                        <strong>⚠️ Important:</strong> Make sure to select the correct bit format (26 or 34) that matches your RFID cards. Incorrect settings will prevent cards from being read properly.
+                    </div>
+
+                    <form id="configForm">
+                        <div class="config-grid">
+                            <div class="config-card">
+                                <h4>Reader 1</h4>
+                                <p>Main Entrance</p>
+                                <div class="form-group">
+                                    <label>Wiegand Bits</label>
+                                    <select id="reader1Bits" class="form-control">
+                                        <option value="26">26-bit (Standard)</option>
+                                        <option value="34">34-bit (Extended)</option>
+                                    </select>
+                                </div>
+                                <div class="reader-status" id="reader1Status">
+                                    <small>Current: <span class="current-bits">-</span> bit</small>
+                                </div>
+                            </div>
+
+                            <div class="config-card">
+                                <h4>Reader 2</h4>
+                                <p>Secondary Door</p>
+                                <div class="form-group">
+                                    <label>Wiegand Bits</label>
+                                    <select id="reader2Bits" class="form-control">
+                                        <option value="26">26-bit (Standard)</option>
+                                        <option value="34">34-bit (Extended)</option>
+                                    </select>
+                                </div>
+                                <div class="reader-status" id="reader2Status">
+                                    <small>Current: <span class="current-bits">-</span> bit</small>
+                                </div>
+                            </div>
+
+                            <div class="config-card">
+                                <h4>Reader 3</h4>
+                                <p>Auxiliary</p>
+                                <div class="form-group">
+                                    <label>Wiegand Bits</label>
+                                    <select id="reader3Bits" class="form-control">
+                                        <option value="26">26-bit (Standard)</option>
+                                        <option value="34">34-bit (Extended)</option>
+                                    </select>
+                                </div>
+                                <div class="reader-status" id="reader3Status">
+                                    <small>Current: <span class="current-bits">-</span> bit</small>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="form-actions" style="margin-top: 30px;">
+                            <button type="submit" class="btn btn-primary" id="saveConfigBtn">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+                                    <polyline points="17 21 17 13 7 13 7 21"></polyline>
+                                    <polyline points="7 3 7 8 15 8"></polyline>
+                                </svg>
+                                Save Configuration
+                            </button>
+                            <button type="button" class="btn btn-secondary" id="resetConfigBtn">Reset to Current</button>
+                        </div>
+                    </form>
+                </div>
+
+                <div class="card">
+                    <h3>🔄 Duplicate Prevention & Tracking</h3>
+                    <div class="form-group">
+                        <label>Tag Re-Detect Delay (seconds)</label>
+                        <input type="number" id="scanDelay" min="1" max="300" value="60" class="form-control">
+                        <small style="color: #666;">Minimum time before same card can be scanned again (1-300 seconds, prevents duplicate reads)</small>
+                    </div>
+                    
+                    <div class="form-group">
+                        <label style="display: flex; align-items: center; gap: 10px;">
+                            <input type="checkbox" id="entryExitEnabled" style="width: auto;">
+                            <span>Enable Entry/Exit Tracking</span>
+                        </label>
+                        <small style="color: #666; display: block; margin-top: 5px;">
+                            When enabled, transactions are only created if the time gap between card scans satisfies the minimum delay
+                        </small>
+                    </div>
+                    
+                    <div class="form-group" id="entryExitGapGroup" style="display: none; margin-left: 30px;">
+                        <label>Minimum Entry/Exit Gap (seconds)</label>
+                        <input type="number" id="entryExitGap" min="1" max="300" value="300" class="form-control">
+                        <small style="color: #666;">
+                            Time gap required between entry and exit to create a transaction (1-300 seconds, default: 300s = 5 minutes)
+                        </small>
+                    </div>
+                    
+                    <div class="info" style="margin-top: 15px;">
+                        <strong>ℹ️ Entry/Exit Tracking:</strong><br>
+                        When enabled, the system tracks each card's last scan. A transaction is only created when:
+                        <ul style="margin: 10px 0 0 20px; padding: 0;">
+                            <li>The card is scanned for the first time (no transaction yet)</li>
+                            <li>The time since last scan exceeds the minimum gap (transaction created)</li>
+                        </ul>
+                        This prevents duplicate transactions when someone stays in the area and triggers the reader multiple times.
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>🌐 Entity Configuration</h3>
+                    <div class="form-group">
+                        <label>Entity ID (Firebase)</label>
+                        <input type="text" id="entityId" placeholder="default_entity" class="form-control">
+                        <small style="color: #666;">Entity identifier for Firebase cloud sync (change if using multiple sites)</small>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>⚙️ Advanced RFID Settings</h3>
+                    <div class="form-group">
+                        <label>Wiegand Timeout (milliseconds)</label>
+                        <input type="number" id="wiegandTimeout" min="10" max="100" value="25" class="form-control">
+                        <small style="color: #666;">Maximum time between bits before resetting (advanced users only)</small>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>🔒 Security Settings</h3>
+                    <p style="color: #666; margin-bottom: 20px;">Change admin password and API key. After changing, you'll need to update your saved credentials.</p>
+                    
+                    <div class="warning" style="margin-bottom: 20px;">
+                        <strong>⚠️ Important:</strong> After changing the API key, you must update it in your browser localStorage. Use the /setup page or run: <code>setApiKey('new-key')</code>
+                    </div>
+
+                    <form id="securityForm">
+                        <div class="form-group">
+                            <label>New Admin Password (leave blank to keep current)</label>
+                            <input type="password" id="newPassword" placeholder="Minimum 8 characters" class="form-control" autocomplete="new-password">
+                        </div>
+                        
+                        <div class="form-group">
+                            <label>Confirm New Password</label>
+                            <input type="password" id="confirmPassword" placeholder="Re-enter password" class="form-control" autocomplete="new-password">
+                        </div>
+                        
+                        <div class="form-group">
+                            <label>New API Key (leave blank to keep current)</label>
+                            <input type="text" id="newApiKey" placeholder="Minimum 16 characters" class="form-control">
+                        </div>
+                        
+                        <div class="form-actions" style="margin-top: 20px;">
+                            <button type="submit" class="btn btn-danger" id="updateSecurityBtn">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                                    <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                                </svg>
+                                Update Security Settings
+                            </button>
+                        </div>
+                    </form>
+                </div>
+
+                <div class="info" style="margin-top: 20px;">
+                    <strong>ℹ️ About Wiegand Formats:</strong><br>
+                    <strong>26-bit:</strong> Standard format used by most proximity cards (125kHz). Supports 8-bit facility code and 16-bit card number.<br>
+                    <strong>34-bit:</strong> Extended format for larger installations. Supports 16-bit facility code and 16-bit card number.<br><br>
+                    Check your card manufacturer's specifications or test both formats to determine which one your cards use.
                 </div>
             </div>
         </main>

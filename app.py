@@ -31,6 +31,7 @@ os.makedirs(BASE_DIR, exist_ok=True)
 USER_DATA_FILE         = os.path.join(BASE_DIR, "users.json")
 BLOCKED_USERS_FILE     = os.path.join(BASE_DIR, "blocked_users.json")
 DAILY_STATS_FILE       = os.path.join(BASE_DIR, "daily_stats.json")
+CONFIG_FILE            = os.path.join(BASE_DIR, "config.json")
 
 # NEW: transaction directory (daily JSONL files)
 TX_DIR                 = os.path.join(BASE_DIR, "transactions")
@@ -109,6 +110,7 @@ USERS_LOCK = threading.RLock()
 BLOCKED_LOCK = threading.RLock()
 ALLOWED_SET_LOCK = threading.RLock()
 BLOCKED_SET_LOCK = threading.RLock()
+CONFIG_LOCK = threading.RLock()
 
 users = read_json_or_default(USER_DATA_FILE, {})
 blocked_users = read_json_or_default(BLOCKED_USERS_FILE, {})
@@ -165,6 +167,45 @@ def save_blocked_users(new_blocked):
         blocked_users = dict(new_blocked)
         atomic_write_json(BLOCKED_USERS_FILE, blocked_users)
         _rebuild_blocked()
+
+# =========================
+# Configuration management
+# =========================
+def get_config():
+    """Load configuration from file with defaults."""
+    with CONFIG_LOCK:
+        default_config = {
+            "wiegand_bits": {
+                "reader_1": int(os.environ.get('WIEGAND_BITS_READER_1', '26')),
+                "reader_2": int(os.environ.get('WIEGAND_BITS_READER_2', '26')),
+                "reader_3": int(os.environ.get('WIEGAND_BITS_READER_3', '26'))
+            },
+            "wiegand_timeout_ms": int(os.environ.get('WIEGAND_TIMEOUT_MS', '25')),
+            "scan_delay_seconds": int(os.environ.get('SCAN_DELAY_SECONDS', '60')),
+            "entry_exit_tracking": {
+                "enabled": False,
+                "min_gap_seconds": 300  # 5 minutes default
+            },
+            "entity_id": os.environ.get('ENTITY_ID', 'default_entity')
+        }
+        config = read_json_or_default(CONFIG_FILE, default_config)
+        # Ensure all keys exist
+        if "wiegand_bits" not in config:
+            config["wiegand_bits"] = default_config["wiegand_bits"]
+        if "wiegand_timeout_ms" not in config:
+            config["wiegand_timeout_ms"] = default_config["wiegand_timeout_ms"]
+        if "scan_delay_seconds" not in config:
+            config["scan_delay_seconds"] = default_config["scan_delay_seconds"]
+        if "entry_exit_tracking" not in config:
+            config["entry_exit_tracking"] = default_config["entry_exit_tracking"]
+        if "entity_id" not in config:
+            config["entity_id"] = default_config["entity_id"]
+        return config
+
+def save_config(new_config):
+    """Save configuration to file."""
+    with CONFIG_LOCK:
+        atomic_write_json(CONFIG_FILE, new_config)
 
 # =========================
 # Transaction local storage (daily JSONL) + purge
@@ -309,7 +350,43 @@ class ScanRateLimiter:
                 return True
             return False
 
+# =========================
+# Entry/Exit Tracker
+# =========================
+class EntryExitTracker:
+    """Track card scans to only log transactions if entry/exit gap is satisfied."""
+    def __init__(self, enabled=False, min_gap_seconds=300):
+        self.enabled = enabled
+        self.min_gap_seconds = min_gap_seconds
+        self.last_scan = {}  # card_int -> {timestamp, reader}
+        self.lock = threading.Lock()
+    
+    def should_create_transaction(self, card_int, reader_id):
+        """Returns True if transaction should be created."""
+        if not self.enabled:
+            return True  # Tracking disabled, always create
+        
+        now = time.time()
+        with self.lock:
+            if card_int not in self.last_scan:
+                # First scan, record it but don't create transaction yet
+                self.last_scan[card_int] = {"timestamp": now, "reader": reader_id}
+                return False
+            
+            last = self.last_scan[card_int]
+            gap = now - last["timestamp"]
+            
+            # Check if gap is satisfied
+            if gap >= self.min_gap_seconds:
+                # Different entry/exit - create transaction
+                self.last_scan[card_int] = {"timestamp": now, "reader": reader_id}
+                return True
+            else:
+                # Too soon, don't create transaction
+                return False
+
 rate_limiter = ScanRateLimiter(SCAN_DELAY_SECONDS)
+entry_exit_tracker = EntryExitTracker()
 
 # =========================
 # pigpio + Wiegand
@@ -428,6 +505,11 @@ def handle_access(bits, value, reader_id):
         operate_relay("normal_rfid", relay)
     else:
         status = "Access Denied"; name = "Unknown"
+
+    # Check if transaction should be created (entry/exit tracking)
+    if not entry_exit_tracker.should_create_transaction(card_int, reader_id):
+        logging.info(f"Entry/Exit tracking: Skipped transaction for card {card_int} (gap not satisfied)")
+        return
 
     ts = int(time.time())
     tx = {"name":name, "card":str(card_int), "reader":reader_id,
@@ -756,6 +838,146 @@ def health_check():
         "pigpio": pigpio_ok
     })
 
+# --- Configuration ---
+@app.route("/get_config", methods=["GET"])
+@require_auth
+def get_config_route():
+    """Get current system configuration."""
+    try:
+        config = get_config()
+        return jsonify({
+            "status": "success",
+            "config": config
+        })
+    except Exception as e:
+        logging.error(f"get_config error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route("/update_config", methods=["POST"])
+@require_both
+def update_config_route():
+    """Update system configuration and reinitialize readers if needed."""
+    global wiegand1, wiegand2, wiegand3, rate_limiter, entry_exit_tracker, ENTITY_ID
+    try:
+        data = request.get_json(force=True)
+        new_config = data.get("config", {})
+        
+        # Validate wiegand bits
+        if "wiegand_bits" in new_config:
+            for reader_key in ["reader_1", "reader_2", "reader_3"]:
+                bits = new_config["wiegand_bits"].get(reader_key)
+                if bits not in [26, 34]:
+                    return jsonify({
+                        "status": "error",
+                        "message": f"Invalid bits for {reader_key}. Must be 26 or 34."
+                    }), 400
+        
+        # Get current config
+        current_config = get_config()
+        
+        # Check if Wiegand settings changed
+        wiegand_changed = False
+        if "wiegand_bits" in new_config:
+            for reader_key in ["reader_1", "reader_2", "reader_3"]:
+                if new_config["wiegand_bits"].get(reader_key) != current_config["wiegand_bits"].get(reader_key):
+                    wiegand_changed = True
+                    break
+        
+        # Update scan delay if changed
+        if "scan_delay_seconds" in new_config:
+            rate_limiter.delay = new_config["scan_delay_seconds"]
+        
+        # Update entry/exit tracking if changed
+        if "entry_exit_tracking" in new_config:
+            entry_exit_tracker.enabled = new_config["entry_exit_tracking"].get("enabled", False)
+            entry_exit_tracker.min_gap_seconds = new_config["entry_exit_tracking"].get("min_gap_seconds", 300)
+            logging.info(f"Entry/Exit tracking: {'enabled' if entry_exit_tracker.enabled else 'disabled'}, gap={entry_exit_tracker.min_gap_seconds}s")
+        
+        # Update entity ID if changed
+        if "entity_id" in new_config:
+            ENTITY_ID = new_config["entity_id"]
+            logging.info(f"Entity ID updated to: {ENTITY_ID}")
+        
+        # Save new config
+        save_config(new_config)
+        
+        # Reinitialize Wiegand decoders if settings changed
+        if wiegand_changed and pi and pi.connected:
+            try:
+                # Cancel old decoders
+                if wiegand1: wiegand1.cancel()
+                if wiegand2: wiegand2.cancel()
+                if wiegand3: wiegand3.cancel()
+                
+                time.sleep(0.1)  # Brief pause
+                
+                # Create new decoders with updated settings
+                bits1 = new_config["wiegand_bits"]["reader_1"]
+                bits2 = new_config["wiegand_bits"]["reader_2"]
+                bits3 = new_config["wiegand_bits"]["reader_3"]
+                t_ms = new_config.get("wiegand_timeout_ms", 25)
+                
+                wiegand1 = WiegandDecoder(pi, D0_PIN_1, D1_PIN_1, lambda b,v: handle_access(b,v,1), timeout_ms=t_ms, expected_bits=bits1)
+                wiegand2 = WiegandDecoder(pi, D0_PIN_2, D1_PIN_2, lambda b,v: handle_access(b,v,2), timeout_ms=t_ms, expected_bits=bits2)
+                wiegand3 = WiegandDecoder(pi, D0_PIN_3, D1_PIN_3, lambda b,v: handle_access(b,v,3), timeout_ms=t_ms, expected_bits=bits3)
+                
+                logging.info(f"Wiegand readers reinitialized: R1={bits1}bit, R2={bits2}bit, R3={bits3}bit")
+            except Exception as e:
+                logging.error(f"Wiegand reinit error: {e}")
+                return jsonify({
+                    "status": "warning",
+                    "message": f"Config saved but reader reinit failed: {str(e)}"
+                }), 200
+        
+        return jsonify({
+            "status": "success",
+            "message": "Configuration updated" + (" and readers reinitialized" if wiegand_changed else "")
+        })
+    except Exception as e:
+        logging.error(f"update_config error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+# --- Security Settings ---
+@app.route("/update_security", methods=["POST"])
+@require_both
+def update_security():
+    """Update security settings (admin password and/or API key)."""
+    global ADMIN_PASSWORD_HASH, API_KEY
+    try:
+        data = request.get_json(force=True)
+        
+        # Update admin password
+        if "new_password" in data and data["new_password"]:
+            new_password = data["new_password"]
+            if len(new_password) < 8:
+                return jsonify({
+                    "status": "error",
+                    "message": "Password must be at least 8 characters"
+                }), 400
+            
+            ADMIN_PASSWORD_HASH = hash_password(new_password)
+            logging.warning(f"Admin password changed by {active_sessions.get(request.headers.get('Authorization','').replace('Bearer ',''), {}).get('username', 'unknown')}")
+        
+        # Update API key
+        if "new_api_key" in data and data["new_api_key"]:
+            new_api_key = data["new_api_key"]
+            if len(new_api_key) < 16:
+                return jsonify({
+                    "status": "error",
+                    "message": "API key must be at least 16 characters"
+                }), 400
+            
+            API_KEY = new_api_key
+            logging.warning(f"API key changed by {active_sessions.get(request.headers.get('Authorization','').replace('Bearer ',''), {}).get('username', 'unknown')}")
+        
+        return jsonify({
+            "status": "success",
+            "message": "Security settings updated. Please update your saved credentials!"
+        })
+    except Exception as e:
+        logging.error(f"update_security error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 # --- Dashboard ---
 @app.route("/dashboard")
 def dashboard():
@@ -831,15 +1053,23 @@ def main():
         print(f"pigpio init failed: {e}")
         sys.exit(1)
 
-    # Readers (bits configurable)
-    bits1 = int(os.environ.get('WIEGAND_BITS_READER_1', '26'))
-    bits2 = int(os.environ.get('WIEGAND_BITS_READER_2', '26'))
-    bits3 = int(os.environ.get('WIEGAND_BITS_READER_3', '26'))
-    t_ms  = int(os.environ.get('WIEGAND_TIMEOUT_MS', '25'))
+    # Readers (bits configurable via web UI)
+    config = get_config()
+    bits1 = config["wiegand_bits"]["reader_1"]
+    bits2 = config["wiegand_bits"]["reader_2"]
+    bits3 = config["wiegand_bits"]["reader_3"]
+    t_ms  = config["wiegand_timeout_ms"]
+    
+    # Load entry/exit tracking settings
+    entry_exit_tracker.enabled = config["entry_exit_tracking"]["enabled"]
+    entry_exit_tracker.min_gap_seconds = config["entry_exit_tracking"]["min_gap_seconds"]
 
     wiegand1 = WiegandDecoder(pi, D0_PIN_1, D1_PIN_1, lambda b,v: handle_access(b,v,1), timeout_ms=t_ms, expected_bits=bits1)
     wiegand2 = WiegandDecoder(pi, D0_PIN_2, D1_PIN_2, lambda b,v: handle_access(b,v,2), timeout_ms=t_ms, expected_bits=bits2)
     wiegand3 = WiegandDecoder(pi, D0_PIN_3, D1_PIN_3, lambda b,v: handle_access(b,v,3), timeout_ms=t_ms, expected_bits=bits3)
+    
+    logging.info(f"Wiegand readers initialized: R1={bits1}bit, R2={bits2}bit, R3={bits3}bit")
+    logging.info(f"Entry/Exit tracking: {'enabled' if entry_exit_tracker.enabled else 'disabled'}, gap={entry_exit_tracker.min_gap_seconds}s")
 
     # Workers
     threading.Thread(target=transaction_uploader, daemon=True).start()
