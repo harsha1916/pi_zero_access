@@ -103,6 +103,16 @@ def is_internet():
     except Exception:
         return False
 
+def get_cpu_temperature():
+    """Read CPU temperature from Raspberry Pi thermal zone."""
+    try:
+        with open('/sys/class/thermal/thermal_zone0/temp', 'r') as f:
+            temp = float(f.read().strip()) / 1000.0  # Convert millidegrees to degrees
+            return round(temp, 1)
+    except Exception as e:
+        logging.error(f"Failed to read CPU temperature: {e}")
+        return None
+
 # =========================
 # Data stores (thread-safe)
 # =========================
@@ -463,13 +473,28 @@ def pulse_relay(relay_gpio, seconds=1.0):
     except Exception as e:
         logging.error(f"Relay error: {e}")
 
+# Track relay manual override states
+relay_hold_states = {RELAY_1: None, RELAY_2: None, RELAY_3: None}
+RELAY_HOLD_LOCK = threading.RLock()
+
 def operate_relay(action, relay_gpio):
-    if action == "open_hold":
-        GPIO.output(relay_gpio, GPIO.LOW)
-    elif action == "close_hold":
-        GPIO.output(relay_gpio, GPIO.HIGH)
-    elif action in ("normal","normal_rfid"):
-        threading.Thread(target=pulse_relay, args=(relay_gpio,1.0), daemon=True).start()
+    global relay_hold_states
+    with RELAY_HOLD_LOCK:
+        if action == "open_hold":
+            GPIO.output(relay_gpio, GPIO.LOW)
+            relay_hold_states[relay_gpio] = "open_hold"
+        elif action == "close_hold":
+            GPIO.output(relay_gpio, GPIO.HIGH)
+            relay_hold_states[relay_gpio] = "close_hold"
+        elif action in ("normal","normal_rfid"):
+            # Only operate if not in manual hold mode
+            if relay_hold_states.get(relay_gpio) is None:
+                threading.Thread(target=pulse_relay, args=(relay_gpio,1.0), daemon=True).start()
+            # If in hold mode, ignore RFID-triggered relay operations
+        
+        # Clear hold state when normal pulse is explicitly requested (not from RFID)
+        if action == "normal":
+            relay_hold_states[relay_gpio] = None
 
 # CHANGED: thread-safe in-memory buffers
 RECENT_LOCK = threading.RLock()
@@ -495,19 +520,21 @@ def handle_access(bits, value, reader_id):
     with ALLOWED_SET_LOCK:
         is_allowed = card_int in ALLOWED_SET
 
-    # Check if user has privacy protection enabled
-    privacy_protected = False
-    if is_allowed:
+    # Check blocked status FIRST - blocked users cannot access even if they're in allowed set
+    if is_blocked:
+        status = "Blocked"; name = "Blocked"
+        privacy_protected = False
+    elif is_allowed:
+        # Check if user has privacy protection enabled
         with USERS_LOCK:
             u = users.get(str(card_int))
             name = u.get("name","Unknown") if u else "Unknown"
             privacy_protected = u.get("privacy_protected", False) if u else False
         status = "Access Granted"
         operate_relay("normal_rfid", relay)
-    elif is_blocked:
-        status = "Blocked"; name = "Blocked"
     else:
         status = "Access Denied"; name = "Unknown"
+        privacy_protected = False
 
     # PRIVACY PROTECTION: Skip transaction logging if user has privacy enabled
     if privacy_protected:
@@ -689,6 +716,9 @@ def status():
             "users": os.path.exists(USER_DATA_FILE),
             "blocked": os.path.exists(BLOCKED_USERS_FILE),
             "daily_stats": os.path.exists(DAILY_STATS_FILE)
+        },
+        "temperature": {
+            "cpu_celsius": get_cpu_temperature()
         }
     })
 
@@ -1103,6 +1133,127 @@ def health_check():
         "firebase": db is not None,
         "pigpio": pigpio_ok
     })
+
+# --- Time Management ---
+@app.route("/get_system_time", methods=["GET"])
+@require_auth
+def get_system_time():
+    """Get current system time and timezone info."""
+    try:
+        now = datetime.now()
+        return jsonify({
+            "status": "success",
+            "system_time": now.isoformat(),
+            "timestamp": int(now.timestamp()),
+            "timezone": time.strftime("%Z %z"),
+            "formatted": now.strftime("%Y-%m-%d %H:%M:%S")
+        })
+    except Exception as e:
+        logging.error(f"get_system_time error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route("/set_system_time", methods=["POST"])
+@require_both
+def set_system_time():
+    """Set system time from client browser or manual input."""
+    try:
+        data = request.get_json(force=True)
+        timestamp = data.get("timestamp")  # Unix timestamp in seconds
+        
+        if not timestamp:
+            return jsonify({"status": "error", "message": "Timestamp required"}), 400
+        
+        # Convert timestamp to datetime
+        new_time = datetime.fromtimestamp(timestamp)
+        
+        # Format for system date command: YYYY-MM-DD HH:MM:SS
+        time_str = new_time.strftime("%Y-%m-%d %H:%M:%S")
+        
+        # Set system time using timedatectl (systemd method, preferred)
+        # This requires appropriate permissions
+        try:
+            import subprocess
+            result = subprocess.run(
+                ["sudo", "timedatectl", "set-time", time_str],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            
+            if result.returncode == 0:
+                logging.warning(f"System time updated to {time_str} by {active_sessions.get(request.headers.get('Authorization','').replace('Bearer ',''), {}).get('username', 'unknown')}")
+                return jsonify({
+                    "status": "success",
+                    "message": f"System time set to {time_str}",
+                    "new_time": new_time.isoformat()
+                })
+            else:
+                # Fallback to date command
+                result = subprocess.run(
+                    ["sudo", "date", "-s", time_str],
+                    capture_output=True,
+                    text=True,
+                    timeout=5
+                )
+                
+                if result.returncode == 0:
+                    logging.warning(f"System time updated to {time_str} (via date) by {active_sessions.get(request.headers.get('Authorization','').replace('Bearer ',''), {}).get('username', 'unknown')}")
+                    return jsonify({
+                        "status": "success",
+                        "message": f"System time set to {time_str}",
+                        "new_time": new_time.isoformat()
+                    })
+                else:
+                    raise Exception(f"Failed to set time: {result.stderr}")
+                    
+        except subprocess.TimeoutExpired:
+            return jsonify({
+                "status": "error",
+                "message": "Time setting command timed out"
+            }), 500
+        except Exception as e:
+            logging.error(f"Time setting error: {e}")
+            return jsonify({
+                "status": "error",
+                "message": f"Failed to set system time: {str(e)}. Ensure sudo permissions are configured."
+            }), 500
+            
+    except Exception as e:
+        logging.error(f"set_system_time error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route("/enable_ntp", methods=["POST"])
+@require_both
+def enable_ntp():
+    """Enable or disable NTP time synchronization."""
+    try:
+        data = request.get_json(force=True)
+        enable = data.get("enable", True)
+        
+        import subprocess
+        result = subprocess.run(
+            ["sudo", "timedatectl", "set-ntp", "true" if enable else "false"],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        
+        if result.returncode == 0:
+            action = "enabled" if enable else "disabled"
+            logging.warning(f"NTP time sync {action} by {active_sessions.get(request.headers.get('Authorization','').replace('Bearer ',''), {}).get('username', 'unknown')}")
+            return jsonify({
+                "status": "success",
+                "message": f"NTP time synchronization {action}"
+            })
+        else:
+            return jsonify({
+                "status": "error",
+                "message": f"Failed to configure NTP: {result.stderr}"
+            }), 500
+            
+    except Exception as e:
+        logging.error(f"enable_ntp error: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 # --- Configuration ---
 @app.route("/get_config", methods=["GET"])

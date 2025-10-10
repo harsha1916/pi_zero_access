@@ -83,7 +83,7 @@ async function loadSystemStatus() {
     const result = await apiCall('/status');
     if (!result || !result.ok) return;
 
-    const { components, storage } = result.data;
+    const { components, storage, temperature } = result.data;
 
     // Update status badges
     document.getElementById('internetStatus').textContent = components.internet ? 'Connected' : 'Offline';
@@ -98,6 +98,24 @@ async function loadSystemStatus() {
     document.getElementById('storageStatus').textContent = `${storage.tx_dir_gb} / ${storage.cap_gb} GB`;
     document.getElementById('storageStatus').style.color = 
         storage.tx_dir_gb > storage.cap_gb * 0.8 ? 'var(--warning)' : 'var(--success)';
+
+    // Update temperature
+    const tempElement = document.getElementById('temperatureStatus');
+    if (temperature && temperature.cpu_celsius !== null) {
+        const temp = temperature.cpu_celsius;
+        tempElement.textContent = `${temp}°C`;
+        // Color coding: green (<60°C), yellow (60-75°C), red (>75°C)
+        if (temp < 60) {
+            tempElement.style.color = 'var(--success)';
+        } else if (temp < 75) {
+            tempElement.style.color = 'var(--warning)';
+        } else {
+            tempElement.style.color = 'var(--danger)';
+        }
+    } else {
+        tempElement.textContent = 'N/A';
+        tempElement.style.color = '#666';
+    }
 }
 
 async function loadTodayStats() {
@@ -894,6 +912,8 @@ function displayConfiguration(config) {
 
 function initConfiguration() {
     loadConfiguration();
+    loadSystemTime();
+    startBrowserTimeClock();
 
     document.getElementById('configForm').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -930,6 +950,23 @@ function initConfiguration() {
     document.getElementById('securityForm').addEventListener('submit', async (e) => {
         e.preventDefault();
         await updateSecuritySettings();
+    });
+    
+    // Time configuration handlers
+    document.getElementById('syncWithPcBtn').addEventListener('click', async () => {
+        await syncWithPcTime();
+    });
+    
+    document.getElementById('enableNtpBtn').addEventListener('click', async () => {
+        await enableNtpSync();
+    });
+    
+    document.getElementById('refreshTimeBtn').addEventListener('click', async () => {
+        await loadSystemTime();
+    });
+    
+    document.getElementById('setManualTimeBtn').addEventListener('click', async () => {
+        await setManualTime();
     });
 }
 
@@ -1276,4 +1313,194 @@ document.addEventListener('visibilitychange', () => {
         }
     }
 });
+
+// =========================
+// Time Management Functions
+// =========================
+let browserTimeInterval = null;
+let systemTimeData = null;
+
+async function loadSystemTime() {
+    const result = await apiCall('/get_system_time');
+    if (!result || !result.ok) {
+        showNotification('Failed to load system time', 'error');
+        return;
+    }
+    
+    systemTimeData = result.data;
+    
+    // Update system time display
+    const systemTime = new Date(systemTimeData.timestamp * 1000);
+    document.getElementById('systemTimeDisplay').textContent = formatTimeHHMMSS(systemTime);
+    document.getElementById('systemTimezone').textContent = `Timezone: ${systemTimeData.timezone}`;
+    
+    // Check time difference
+    checkTimeDifference();
+}
+
+function startBrowserTimeClock() {
+    // Clear existing interval if any
+    if (browserTimeInterval) {
+        clearInterval(browserTimeInterval);
+    }
+    
+    // Update browser time immediately
+    updateBrowserTime();
+    
+    // Update every second
+    browserTimeInterval = setInterval(() => {
+        updateBrowserTime();
+        
+        // Also update system time display if we have the data
+        if (systemTimeData) {
+            const systemTime = new Date(systemTimeData.timestamp * 1000);
+            systemTime.setSeconds(systemTime.getSeconds() + Math.floor((Date.now() - (systemTimeData.timestamp * 1000)) / 1000));
+            document.getElementById('systemTimeDisplay').textContent = formatTimeHHMMSS(systemTime);
+        }
+    }, 1000);
+}
+
+function updateBrowserTime() {
+    const now = new Date();
+    document.getElementById('browserTimeDisplay').textContent = formatTimeHHMMSS(now);
+    
+    // Get timezone offset
+    const offset = -now.getTimezoneOffset();
+    const offsetHours = Math.floor(Math.abs(offset) / 60);
+    const offsetMinutes = Math.abs(offset) % 60;
+    const offsetSign = offset >= 0 ? '+' : '-';
+    const offsetString = `${offsetSign}${String(offsetHours).padStart(2, '0')}:${String(offsetMinutes).padStart(2, '0')}`;
+    
+    document.getElementById('browserTimezone').textContent = `Timezone: UTC${offsetString}`;
+}
+
+function formatTimeHHMMSS(date) {
+    const hours = String(date.getHours()).padStart(2, '0');
+    const minutes = String(date.getMinutes()).padStart(2, '0');
+    const seconds = String(date.getSeconds()).padStart(2, '0');
+    return `${hours}:${minutes}:${seconds}`;
+}
+
+function checkTimeDifference() {
+    if (!systemTimeData) return;
+    
+    const systemTimestamp = systemTimeData.timestamp;
+    const browserTimestamp = Math.floor(Date.now() / 1000);
+    const differenceSeconds = Math.abs(browserTimestamp - systemTimestamp);
+    
+    const alertDiv = document.getElementById('timeDifferenceAlert');
+    const differenceSpan = document.getElementById('timeDifference');
+    
+    // Show alert if difference is more than 10 seconds
+    if (differenceSeconds > 10) {
+        const minutes = Math.floor(differenceSeconds / 60);
+        const seconds = differenceSeconds % 60;
+        
+        let differenceText = '';
+        if (minutes > 0) {
+            differenceText = `${minutes} minute${minutes > 1 ? 's' : ''} ${seconds} second${seconds !== 1 ? 's' : ''}`;
+        } else {
+            differenceText = `${seconds} second${seconds !== 1 ? 's' : ''}`;
+        }
+        
+        differenceSpan.textContent = differenceText;
+        alertDiv.style.display = 'block';
+    } else {
+        alertDiv.style.display = 'none';
+    }
+}
+
+async function syncWithPcTime() {
+    if (!confirm('This will set the system time to match your PC\'s current time. Continue?')) {
+        return;
+    }
+    
+    const syncBtn = document.getElementById('syncWithPcBtn');
+    const originalText = syncBtn.innerHTML;
+    syncBtn.disabled = true;
+    syncBtn.innerHTML = '<span>Syncing...</span>';
+    
+    // Get current browser timestamp
+    const browserTimestamp = Math.floor(Date.now() / 1000);
+    
+    const result = await apiCall('/set_system_time', {
+        method: 'POST',
+        body: JSON.stringify({ timestamp: browserTimestamp })
+    });
+    
+    syncBtn.disabled = false;
+    syncBtn.innerHTML = originalText;
+    
+    if (result && result.ok) {
+        showNotification('System time synchronized with your PC!', 'success');
+        setTimeout(() => loadSystemTime(), 1000);
+    } else {
+        showNotification(result?.data?.message || 'Failed to sync time. Check sudo permissions.', 'error');
+    }
+}
+
+async function enableNtpSync() {
+    if (!confirm('This will enable automatic NTP time synchronization. The system will sync time from internet time servers. Continue?')) {
+        return;
+    }
+    
+    const ntpBtn = document.getElementById('enableNtpBtn');
+    const originalText = ntpBtn.innerHTML;
+    ntpBtn.disabled = true;
+    ntpBtn.innerHTML = '<span>Enabling...</span>';
+    
+    const result = await apiCall('/enable_ntp', {
+        method: 'POST',
+        body: JSON.stringify({ enable: true })
+    });
+    
+    ntpBtn.disabled = false;
+    ntpBtn.innerHTML = originalText;
+    
+    if (result && result.ok) {
+        showNotification('NTP time synchronization enabled!', 'success');
+        setTimeout(() => loadSystemTime(), 2000);
+    } else {
+        showNotification(result?.data?.message || 'Failed to enable NTP. Check sudo permissions.', 'error');
+    }
+}
+
+async function setManualTime() {
+    const manualTimeInput = document.getElementById('manualTimeInput');
+    const timeValue = manualTimeInput.value;
+    
+    if (!timeValue) {
+        showNotification('Please select a date and time', 'error');
+        return;
+    }
+    
+    if (!confirm(`Set system time to ${timeValue}?`)) {
+        return;
+    }
+    
+    const setBtn = document.getElementById('setManualTimeBtn');
+    const originalText = setBtn.innerHTML;
+    setBtn.disabled = true;
+    setBtn.innerHTML = '<span>Setting...</span>';
+    
+    // Convert datetime-local input to timestamp
+    const selectedDate = new Date(timeValue);
+    const timestamp = Math.floor(selectedDate.getTime() / 1000);
+    
+    const result = await apiCall('/set_system_time', {
+        method: 'POST',
+        body: JSON.stringify({ timestamp: timestamp })
+    });
+    
+    setBtn.disabled = false;
+    setBtn.innerHTML = originalText;
+    
+    if (result && result.ok) {
+        showNotification('System time set successfully!', 'success');
+        manualTimeInput.value = '';
+        setTimeout(() => loadSystemTime(), 1000);
+    } else {
+        showNotification(result?.data?.message || 'Failed to set time. Check sudo permissions.', 'error');
+    }
+}
 

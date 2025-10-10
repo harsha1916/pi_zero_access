@@ -145,6 +145,18 @@
                             <p id="storageStatus">Checking...</p>
                         </div>
                     </div>
+                    
+                    <div class="stat-card">
+                        <div class="stat-icon" style="background: #E91E63;">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"></path>
+                            </svg>
+                        </div>
+                        <div class="stat-info">
+                            <h3>CPU Temperature</h3>
+                            <p id="temperatureStatus">Checking...</p>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Today's Stats -->
@@ -689,6 +701,88 @@
                             </svg>
                             Save Entity ID
                         </button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>🕐 System Time Configuration</h3>
+                    <p style="color: #666; margin-bottom: 20px;">Configure system time for accurate transaction logging. The Pi Zero 2W doesn't have a real-time clock, so time may reset on power loss.</p>
+                    
+                    <div class="warning" style="margin-bottom: 20px;">
+                        <strong>⚠️ Important:</strong> Setting system time requires sudo permissions. Ensure the service has proper permissions configured.
+                    </div>
+
+                    <div class="time-display-section" style="background: #f5f5f5; padding: 20px; border-radius: 8px; margin-bottom: 20px;">
+                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+                            <div>
+                                <label style="font-weight: 600; color: #333; display: block; margin-bottom: 8px;">System Time</label>
+                                <div id="systemTimeDisplay" style="font-size: 24px; font-weight: 700; color: #2196F3; font-family: monospace;">
+                                    Loading...
+                                </div>
+                                <small id="systemTimezone" style="color: #666; display: block; margin-top: 4px;">Timezone: -</small>
+                            </div>
+                            <div>
+                                <label style="font-weight: 600; color: #333; display: block; margin-bottom: 8px;">Your PC Time</label>
+                                <div id="browserTimeDisplay" style="font-size: 24px; font-weight: 700; color: #4CAF50; font-family: monospace;">
+                                    --:--:--
+                                </div>
+                                <small id="browserTimezone" style="color: #666; display: block; margin-top: 4px;">Timezone: -</small>
+                            </div>
+                        </div>
+                        
+                        <div id="timeDifferenceAlert" style="display: none; margin-top: 15px; padding: 12px; background: #fff3cd; border-left: 4px solid #ffc107; color: #856404;">
+                            <strong>⚠️ Time Mismatch:</strong> System time differs from your PC by <span id="timeDifference"></span>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Quick Actions</label>
+                        <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                            <button type="button" class="btn btn-primary" id="syncWithPcBtn">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
+                                </svg>
+                                Sync with PC Time
+                            </button>
+                            <button type="button" class="btn btn-success" id="enableNtpBtn">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <circle cx="12" cy="12" r="10"></circle>
+                                    <polyline points="12 6 12 12 16 14"></polyline>
+                                </svg>
+                                Enable NTP Sync
+                            </button>
+                            <button type="button" class="btn btn-secondary" id="refreshTimeBtn">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
+                                </svg>
+                                Refresh
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Manual Time Setting</label>
+                        <div style="display: flex; gap: 10px; align-items: end;">
+                            <div style="flex: 1;">
+                                <input type="datetime-local" id="manualTimeInput" class="form-control">
+                                <small style="color: #666;">Enter date and time to set manually</small>
+                            </div>
+                            <button type="button" class="btn btn-warning" id="setManualTimeBtn">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <circle cx="12" cy="12" r="10"></circle>
+                                    <polyline points="12 6 12 12 16 14"></polyline>
+                                </svg>
+                                Set Time
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="info" style="margin-top: 15px;">
+                        <strong>ℹ️ About Time Synchronization:</strong><br>
+                        <strong>Sync with PC:</strong> Sets the system time to match your computer's current time (recommended for initial setup)<br>
+                        <strong>Enable NTP:</strong> Enables automatic internet time synchronization (requires internet connection)<br>
+                        <strong>Manual Setting:</strong> Set a specific date and time manually<br><br>
+                        <strong>Note:</strong> After setting time, you may need to reload the page to see updated timestamps in transactions.
                     </div>
                 </div>
 
